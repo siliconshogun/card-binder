@@ -114,6 +114,8 @@ const Core = (() => {
     dptrainerkit1blue: 'tk-dp-m', dptrainerkit1gold: 'tk-dp-l', hgsstrainerkitlighting: 'tk-hs-r', hgsstrainerkitwater: 'tk-hs-g',
     smtrainerkitalolanraichu: 'tk-sm-r', smtrainerkitlycanroc: 'tk-sm-l'
   };
+  // sets TCGdex has few or no pictures for, and their names on Scrydex
+  const SCRYDEX = { mep: 'mep', '2023sv': 'mcd23', '2024sv': 'mcd24' };
   const EXTRA = { cel25: ['cel25cc'], '30th': ['30th-c'], sm115: ['sma'], 'swsh4.5': ['swsh4.5sv'], swsh9: ['swsh9tg'], swsh10: ['swsh10tg'], swsh11: ['swsh11tg'], swsh12: ['swsh12tg'], 'swsh12.5': ['swsh12.5gg'], ex10: ['exu'], bw11: ['rc'], sv01: ['sve'], me01: ['mee'] };
   const nm = s => squash(String(s).replace(/\(.*?\)/g, '').replace(/δ/g, '').replace(/♀/g, ' f').replace(/♂/g, ' m').replace(/^_+/, 'your'));
   const alike = (a, b) => a === b || (Math.min(a.length, b.length) > 3 && (a.startsWith(b) || b.startsWith(a) || a.endsWith(b) || b.endsWith(a)));
@@ -137,7 +139,7 @@ const Core = (() => {
     for (const c of cards) {
       const id = c.id.slice(0, -(c.localId.length + 1));
       if (isPocket(id)) continue;
-      (bySet[id] ??= []).push([numNorm(c.localId), nm(c.name), c.image || fallback[c.id] || (id === 'mep' ? 'g:https://assets.tcgdex.net/en/me/mep/' + c.localId : ''), c.localId, c.name]);
+      (bySet[id] ??= []).push([numNorm(c.localId), nm(c.name), c.image || fallback[c.id] || (SCRYDEX[id] ? `${id === 'mep' ? 'https://assets.tcgdex.net/en/me/mep/' + c.localId + ' ' : ''}s:${SCRYDEX[id]}-${numNorm(c.localId)}` : ''), c.localId, c.name, c.id]);
     }
     const setId = name => { const q = squash(name); return ALIAS[q] || byName[q] || byName[q + 'baseset'] || ''; };
     return { bySet, setId, logo };
@@ -160,11 +162,38 @@ const Core = (() => {
     return find(own, true) || find(from, true) || find(own, false) || find(from, false);
   }
 
-  function urlFor(p, big) {
-    if (!p) return '';
-    if (p.startsWith('p:')) return 'https://images.pokemontcg.io/' + p.slice(2) + (big ? '_hires.png' : '.png');
-    if (p.startsWith('s:')) return 'https://images.scrydex.com/pokemon/' + p.slice(2) + (big ? '/large' : '/small');
-    return p.replace(/^g:/, '') + (big ? '/high.webp' : '/low.webp');
+  // The TCGdex entry for exactly this product. Stamped, jumbo and error versions return null, because a normal card's price would mislead.
+  function match(ix, sheetName, c, override) {
+    const own = EXTRAsets(override || ix.setId(sheetName));
+    const ids = own.length ? (c[1] !== sheetName && EXTRA[own[0]] ? [...own].reverse() : own) : c[1].startsWith(sheetName) ? EXTRAsets(ix.setId(c[1])) : [];
+    const n = numNorm(c[2]), name = nm(c[0]), digits = n.replace(/^[A-Z]+/, '');
+    for (const id of ids) {
+      const L = ix.bySet[id] || [], ok = x => alike(x[1], name) || typo(x[1], name);
+      const hit = L.find(x => x[0] === n && ok(x)) || L.find(x => digits && x[0].replace(/^[A-Z]+/, '').replace(/^0+/, '') === digits && ok(x));
+      if (hit) return hit;
+    }
+    for (const id of ids) { const same = (ix.bySet[id] || []).filter(x => x[1] === name); if (same.length === 1) return same[0]; }
+    return null;
+  }
+
+  // d: [time, 30-day average, reverse holo average, trend, reverse holo trend, { US prices }]. fx: euros and dollars per pound.
+  function price(d, c, v, fx) {
+    if (!d || !fx || /(Winner|Staff|Pok.mon Center|NY) Stamp/i.test(c[7])) return null;
+    const eur = x => x > 0 ? { gbp: x / fx.EUR, from: 'eu' } : null, usd = re => { for (const k of Object.keys(d[5] || {})) if (re.test(k) && d[5][k] > 0) return { gbp: d[5][k] / fx.USD, from: 'us' }; return null; };
+    if (v === 'Rev Holo') return eur(d[2]) || eur(d[4]) || usd(/^reverse/);
+    if (v === '1st Edition') return usd(/^1st/);
+    if (v !== 'Unlimited' && v !== 'Have') return null;
+    if (/confetti/i.test(c[7]) && /202\d$/.test(c[1])) { const h = eur(d[2]) || eur(d[4]); if (h) return h; }
+    // Cardmarket sometimes carries the holo's price on the non-holo card, so a figure far above the US one is not trusted.
+    const e = eur(d[1]) || eur(d[3]), u = usd(/^(unlimited|normal|holofoil)/);
+    return !e || (u && e.gbp > 5 && e.gbp > u.gbp * 2.5) ? u || e : e;
+  }
+
+  // Every address to try for a picture, best first. The older pokemontcg.io pictures fall back to Scrydex, which has the same ones.
+  function urlsFor(p, big) {
+    const scry = id => 'https://images.scrydex.com/pokemon/' + id + (big ? '/large' : '/small');
+    return p ? p.split(' ').flatMap(x => x.startsWith('p:') ? ['https://images.pokemontcg.io/' + x.slice(2) + (big ? '_hires.png' : '.png'), scry(x.slice(2).replace('/', '-'))]
+      : x.startsWith('s:') ? [scry(x.slice(2))] : [x + (big ? '/high.webp' : '/low.webp')]) : [];
   }
 
   /* ---------- merging two copies of a collection: newest change to each item wins ---------- */
@@ -182,6 +211,6 @@ const Core = (() => {
   }
   const canon = o => { const s = {}; for (const p of Object.keys(o).sort()) s[p] = o[p] && typeof o[p] === 'object' && !Array.isArray(o[p]) ? Object.fromEntries(Object.entries(o[p]).sort((x, y) => x[0] < y[0] ? -1 : 1)) : o[p]; return JSON.stringify(s); };
 
-  return { VARIANTS, plain, squash, numNorm, readWorkbook, keyOf, keysFor, pictureIndex, picture, urlFor, EXTRAsets, isPocket, merge, emptyCol, canon, groupFor };
+  return { VARIANTS, plain, squash, numNorm, readWorkbook, keyOf, keysFor, pictureIndex, picture, match, price, urlsFor, EXTRAsets, isPocket, merge, emptyCol, canon, groupFor };
 })();
 if (typeof module !== 'undefined') module.exports = Core;

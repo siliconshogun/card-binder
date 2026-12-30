@@ -1,0 +1,5 @@
+.cap .price{display:block;font-weight:700;min-height:1.3em;font-variant-numeric:tabular-nums}
+.step .worth{grid-column:1/-1;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:15px}
+#worth:empty{display:none}
+.top{padding-left:1.6em;max-width:640px}.top li{padding:5px 0}.top .price{float:right;margin-left:12px;font-variant-numeric:tabular-nums}
+.top a{color:inherit}
