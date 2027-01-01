@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 9;
+const VERSION = 10;
 /* ================= storage (this device) ================= */
 const DB = (() => {
   const open = new Promise((ok, no) => { const r = indexedDB.open('card-binder', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -166,7 +166,10 @@ const bar = (a, b) => `<div class="bar"><i style="width:${b ? a / b * 100 : 0}%"
 const seg = (act, cur, opts) => `<div class="seg" role="group">${opts.map(([v, t]) => `<button data-act="${act}" data-v="${esc(v)}" aria-pressed="${v === cur}">${esc(t)}</button>`).join('')}</div>`;
 // Set logos: TCGdex first, then Scrydex, then a small gold badge with the set's initials
 const SCRY_LOGO = { '30th': 'me55', mep: 'mep', svp: 'svp', basep: 'basep', 'sm3.5': 'sm35', 'sm7.5': 'sm75' };
+// logos kept in this folder, for sets the databases have none for
+const OWN_LOGO = { 'W Promotional cards': 'logo-w-promos.png', 'Best of Game': 'logo-best-of-game.png', 'Pre-Release': 'logo-prerelease.png' };
 function logosOf(s) {
+  if (OWN_LOGO[s.n]) return [OWN_LOGO[s.n]];
   const id = ix ? s.tcg || col.src[s.n]?.[0] || ix.setId(s.n) : '', m = /^(me|sv)0?(\d+)(?:\.(\d))?$/.exec(id || '');
   const scry = s.n === "McDonald's Collection" ? 'mcd21' : SCRY_LOGO[id] || (m ? m[1] + m[2] + (m[3] ? 'pt' + m[3] : '') : '');
   return [id && ix.logo[id], scry && `https://images.scrydex.com/pokemon/${scry}-logo/logo`].filter(Boolean);
