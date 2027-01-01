@@ -12,3 +12,12 @@ dialog .flick button{width:52px;padding:0;font-size:24px;line-height:1}
 dialog .flick span{min-width:92px;text-align:center;font-variant-numeric:tabular-nums}
 dialog .flick .x{position:static;float:none;width:44px;margin-left:auto}
 dialog{touch-action:pan-y pinch-zoom}
+.set .lg{display:grid;place-items:center;width:72px;min-height:40px}
+.lg img.bad,.logo.bad,.lg img:not(.bad)+.badge{display:none}
+.badge{background:var(--gold,#fccc0c);color:#1c1610;font-weight:700;font-style:italic;font-size:17px;line-height:1;padding:8px 13px;clip-path:polygon(7px 0,100% 0,calc(100% - 7px) 100%,0 100%);white-space:nowrap}
+.heart{position:absolute;left:6px;top:6px;width:44px;height:44px;border-radius:50%;padding:0;background:rgba(255,255,255,.92);color:#1d1514;border:2px solid #8a7a77;font-size:20px;line-height:1}
+.heart[aria-pressed=true]{background:var(--red);border-color:#fff;color:#fff}
+.have .heart:not([aria-pressed=true]){display:none}
+textarea{display:block;width:100%;max-width:640px;margin-top:4px;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;font-weight:400;color:inherit;background:var(--panel,var(--bg));border:1px solid var(--line);border-radius:8px;padding:10px}
+.cmbox ol{padding-left:1.4em;max-width:68ch}.cmbox li{padding:3px 0}.set .when{display:block}
+@media(max-width:700px){header nav{gap:0;padding-inline:4px}header nav a{padding:10px 5px;font-size:14px;letter-spacing:-.01em}.tile .tick,.tile .heart{width:38px;height:38px;min-height:0}}

@@ -197,10 +197,10 @@ const Core = (() => {
   }
 
   /* ---------- merging two copies of a collection: newest change to each item wins ---------- */
-  const emptyCol = () => ({ v: 1, q: {}, img: {}, src: {}, custom: {}, skip: {} });
+  const emptyCol = () => ({ v: 1, q: {}, img: {}, src: {}, custom: {}, skip: {}, want: {} });
   function merge(a, b) {
     const out = emptyCol();
-    for (const part of ['q', 'img', 'src', 'custom', 'skip']) {
+    for (const part of ['q', 'img', 'src', 'custom', 'skip', 'want']) {
       const A = a?.[part] || {}, B = b?.[part] || {};
       for (const k of new Set([...Object.keys(A), ...Object.keys(B)])) {
         const x = A[k], y = B[k];

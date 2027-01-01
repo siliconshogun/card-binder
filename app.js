@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 7;
+const VERSION = 9;
 /* ================= storage (this device) ================= */
 const DB = (() => {
   const open = new Promise((ok, no) => { const r = indexedDB.open('card-binder', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -43,7 +43,16 @@ function rebuild() {
     return { ...s, c, k };
   });
 }
-function setQty(k, v, n) { col.q[k + '\t' + v] = [n, now()]; changed(); }
+const wantQty = k => col.want[k]?.[0] || 0;
+function setQty(k, v, n) {
+  const more = n - qty(k, v), want = wantQty(k);
+  col.q[k + '\t' + v] = [n, now()];
+  if (more > 0 && want) {   // got one: take it off the wants list
+    col.want[k] = [Math.max(0, want - more), now()];
+    toast('Also taken off your wants list.', () => { col.want[k] = [want, now()]; changed(); repaint(k); });
+  }
+  changed();
+}
 let saveT;
 function changed() { edits++; clearTimeout(saveT); saveT = setTimeout(() => DB.set('col', col), 150); LS.set('dirty', true); badge(); Sync.soon(); }
 let edits = 0;
@@ -109,14 +118,18 @@ const Price = (() => {
     document.querySelectorAll('.price[data-pi]').forEach(e => { const [si, i, v] = e.dataset.pi.split('~'), s = sheets[si]; if (s?.c[i]) e.textContent = o.tag(o.get(s, +i, v || o.shown(s, +i, ''))); });
     const d = $('#card'); if (d.open) { const s = sheets[d.dataset.s]; d.querySelectorAll('[data-dp]').forEach(e => e.innerHTML = priceHtml(s, +d.dataset.i, e.dataset.dp)); }
     const w = $('#worth'); if (w) w.innerHTML = o.line(w.dataset.set ? sheets.filter(s => s.n === w.dataset.set) : sheets);
+    paintWants();
   }, 700); }
+  // Cardmarket finds a Pokémon by its name followed by its abilities and attacks, and other cards by name alone
+  const wantLine = j => { if (!j.name) return ''; const moves = [...(j.abilities || []), ...(j.attacks || [])].map(x => x.name).filter(Boolean); return j.category === 'Pokemon' ? (moves.length ? [j.name, ...moves].join(' ') : '') : j.name; };
+  o.names = ids => { const add = [...new Set(ids)].filter(id => o.data[id]?.[6] == null && (tries[id] || 0) < 3), f = new Set(add); if (!add.length) return 0; queue = [...add, ...queue.filter(x => !f.has(x))]; pump(); return add.length; };
   async function one(id) {
     try {
       const r = await fetch('https://api.tcgdex.net/v2/en/cards/' + encodeURIComponent(id));
       if (!r.ok && r.status !== 404) throw 0;
-      const p = r.ok ? (await r.json()).pricing || {} : {}, m = p.cardmarket || {}, us = {};
+      const j = r.ok ? await r.json() : {}, p = j.pricing || {}, m = p.cardmarket || {}, us = {};
       for (const [k, x] of Object.entries(p.tcgplayer || {})) if (x?.marketPrice) us[k] = x.marketPrice;
-      o.data[id] = [now(), m.avg30 || 0, m['avg30-holo'] || 0, m.trend || 0, m['trend-holo'] || 0, us];
+      o.data[id] = [now(), m.avg30 || 0, m['avg30-holo'] || 0, m.trend || 0, m['trend-holo'] || 0, us, wantLine(j)];
     } catch { tries[id] = (tries[id] || 0) + 1; }
     if (++unsaved >= 60) persist();
   }
@@ -129,8 +142,8 @@ const Price = (() => {
   const eye = 'IntersectionObserver' in window ? new IntersectionObserver(es => { const ids = []; for (const e of es) if (e.isIntersecting) { eye.unobserve(e.target); const s = sheets[e.target.dataset.s], m = s?.c[e.target.dataset.i] && o.match(s, +e.target.dataset.i); if (m) ids.push(m[5]); } if (ids.length) o.want(ids, true); }, { rootMargin: '200px' }) : null;
   o.watch = root => { if (o.on && eye) { eye.disconnect(); root.querySelectorAll('.tile[data-s]').forEach(t => eye.observe(t)); } };
   o.start = async () => {
-    if (!o.on) return;
     if (!Object.keys(o.data).length) o.data = await DB.get('prices') || {};
+    if (!o.on) { paintWants(); return; }
     const saved = await DB.get('fx'); o.fx = saved || { EUR: 1.15, USD: 1.34, at: 0 };
     paintSoon();
     if (now() - o.fx.at > 864e5) try { const r = await fetch('https://api.frankfurter.dev/v1/latest?base=GBP&symbols=EUR,USD'), j = await r.json(); if (j.rates?.EUR > 0 && j.rates?.USD > 0) { o.fx = { EUR: j.rates.EUR, USD: j.rates.USD, at: now() }; await DB.set('fx', o.fx); } } catch { }
@@ -151,7 +164,15 @@ const Price = (() => {
 const url = n => '#/set/' + encodeURIComponent(n);
 const bar = (a, b) => `<div class="bar"><i style="width:${b ? a / b * 100 : 0}%"></i></div>`;
 const seg = (act, cur, opts) => `<div class="seg" role="group">${opts.map(([v, t]) => `<button data-act="${act}" data-v="${esc(v)}" aria-pressed="${v === cur}">${esc(t)}</button>`).join('')}</div>`;
-const logoOf = s => { const id = ix && (s.tcg || col.src[s.n]?.[0] || ix.setId(s.n)); return id && ix.logo[id] || ''; };
+// Set logos: TCGdex first, then Scrydex, then a small gold badge with the set's initials
+const SCRY_LOGO = { '30th': 'me55', mep: 'mep', svp: 'svp', basep: 'basep', 'sm3.5': 'sm35', 'sm7.5': 'sm75' };
+function logosOf(s) {
+  const id = ix ? s.tcg || col.src[s.n]?.[0] || ix.setId(s.n) : '', m = /^(me|sv)0?(\d+)(?:\.(\d))?$/.exec(id || '');
+  const scry = s.n === "McDonald's Collection" ? 'mcd21' : SCRY_LOGO[id] || (m ? m[1] + m[2] + (m[3] ? 'pt' + m[3] : '') : '');
+  return [id && ix.logo[id], scry && `https://images.scrydex.com/pokemon/${scry}-logo/logo`].filter(Boolean);
+}
+const logoImg = (s, cls) => { const [u, ...more] = logosOf(s); return u ? `<img loading="lazy"${cls ? ` class="${cls}"` : ''} src="${esc(u)}"${more.length ? ` data-more="${esc(more.join(' '))}"` : ''} alt="">` : ''; };
+const badgeText = n => /^WCD(\d{4})/.exec(n)?.[1] || (/^W /.test(n) ? 'W' : n.replace(/Pok[eé]mon|Play!|\(|\)/g, ' ').replace(/\b20(\d\d)\b/, '$1').split(/[\s-]+/).filter(w => w && !/^(and|the)$/i.test(w)).map(w => /^\d/.test(w) || /^[A-Z]{2}|^S\d/.test(w) ? w : w[0]).join('').slice(0, 5));
 
 function newSets() {
   if (!ix || !cat) return [];
@@ -176,11 +197,11 @@ function vHome() {
   const L = sheets.map(s => ({ s, h: count(s), t: s.c.length }));
   const started = L.filter(x => x.h), cards = started.reduce((a, x) => a + x.h, 0), of = started.reduce((a, x) => a + x.t, 0);
   const mode = view.home || (started.length ? 'started' : 'all'), show = mode === 'started' ? started : L, fresh = freshSets();
-  const row = x => { const l = logoOf(x.s); return `<a class="set" href="${url(x.s.n)}"><span>${l ? `<img loading="lazy" src="${esc(l)}" alt="">` : ''}</span><span><span class="t"><span>${esc(x.s.n)}</span><span>${nf(x.h)} / ${nf(x.t)}</span></span>${bar(x.h, x.t)}</span></a>`; };
+  const row = x => `<a class="set" href="${url(x.s.n)}"><span class="lg">${logoImg(x.s)}<i class="badge" aria-hidden="true">${esc(badgeText(x.s.n))}</i></span><span><span class="t"><span>${esc(x.s.n)}</span><span>${nf(x.h)} / ${nf(x.t)}</span></span>${bar(x.h, x.t)}</span></a>`;
   const groups = [...new Set(show.map(x => x.s.g))];
   main.innerHTML = `<h1>${nf(cards)} cards in ${started.length} sets</h1><p class="dim">${pct(cards, of)}% of the ${nf(of)} cards in the sets you've started.</p><p id="worth">${Price.line(sheets)}</p>
   ${fresh.length ? `<div class="note"><p><b>New since your spreadsheet</b></p><div class="row">${fresh.map(f => `<button data-act="addset" data-v="${esc(f.id)}">Add ${esc(f.name)}</button>`).join('')}</div></div>` : ''}
-  <div class="row">${seg('home', mode, [['started', 'My sets'], ['all', 'All sets']])}</div>
+  <div class="row">${seg('home', mode, [['started', 'My sets'], ['all', 'All sets']])}${eyeBtn()}</div>
   ${mode === 'started' ? groups.map(g => `<h2>${esc(g)}</h2><div class="sets">${show.filter(x => x.s.g === g).map(row).join('')}</div>`).join('')
       : groups.map(g => { const a = show.filter(x => x.s.g === g); return `<details data-g="${esc(g)}" ${LS.get('open', []).includes(g) ? 'open' : ''}><summary>${esc(g)} <span class="dim">${a.length} set${a.length > 1 ? 's' : ''}, ${nf(a.reduce((n, x) => n + x.h, 0))} owned</span></summary><div class="sets">${a.map(row).join('')}</div></details>`; }).join('')}`;
   main.querySelectorAll('details').forEach(d => d.addEventListener('toggle', () => { const o = new Set(LS.get('open', [])); d.open ? o.add(d.dataset.g) : o.delete(d.dataset.g); LS.set('open', [...o]); }));
@@ -189,6 +210,7 @@ const tile = (si, i, v, showSet) => {
   const s = sheets[si], c = s.c[i], h = owns(s, i, v), n = v ? qty(s.k[i], v) : total(s, i);
   return `<div class="tile${h ? ' have' : ''}" data-s="${si}" data-i="${i}"><button class="pic" data-act="open" aria-label="Details for ${esc(c[0])}"><span>${esc(c[0])}<small class="dim">${esc(c[2])}</small></span>${imgTag(picFor(s, i), false, '')}</button>
   <button class="tick" data-act="tick" aria-pressed="${h}" aria-label="Have ${esc(c[0])} ${esc(c[2])}">${h ? (n > 1 ? n : '✓') : '+'}</button>
+  <button class="heart" data-act="want" aria-pressed="${wantQty(s.k[i]) > 0}" aria-label="Want ${esc(c[0])} ${esc(c[2])}">${wantQty(s.k[i]) ? '♥\uFE0E' : '♡'}</button>
   <div class="cap"><b>${esc(c[0])}</b><span class="dim clip">${esc([c[2], showSet ? s.n : c[7] || (c[1] !== s.n ? c[1] : c[6])].filter(Boolean).join(' · '))}</span>${Price.on ? `<span class="price" data-pi="${si}~${i}~${esc(v || '')}">${Price.tag(Price.get(s, i, Price.shown(s, i, v)))}</span>` : ''}</div></div>`;
 };
 function vSet(name) {
@@ -198,12 +220,13 @@ function vSet(name) {
   const v = view.variant, usable = s.c.map((c, i) => i).filter(i => !v || variants(s, s.c[i]).includes(v) || qty(s.k[i], v));
   const have = usable.filter(i => owns(s, i, v)), list = usable.filter(i => view.filter === 'all' || owns(s, i, v) === (view.filter === 'have'));
   const used = s.cols.filter((x, b) => s.c.some(c => c[8] >> b & 1)), names = s.c.map(c => c[1]), runs = names.filter((n, i) => n !== names[i - 1]).length, heads = runs > 1 && runs === new Set(names).size && runs < 25;
-  let prev = null; const l = logoOf(s);
-  main.innerHTML = `${l ? `<img class="logo" src="${esc(l)}" alt="">` : ''}<h1>${esc(s.n)}</h1>
+  let prev = null;
+  main.innerHTML = `${logoImg(s, 'logo')}<h1>${esc(s.n)}</h1>
   <p><b id="n">${nf(have.length)}</b> of ${nf(usable.length)} ${v ? esc(v) + ' ' : ''}cards (<span id="p">${pct(have.length, usable.length)}</span>%)</p><div id="b" style="max-width:480px">${bar(have.length, usable.length)}</div><p id="worth" data-set="${esc(s.n)}">${Price.line([s])}</p>
   <div class="row"><select id="jump" class="grow" aria-label="Go to set" style="max-width:340px">${[...new Set(sheets.map(x => x.g))].map(g => `<optgroup label="${esc(g)}">${sheets.filter(x => x.g === g).map(x => `<option${x.n === s.n ? ' selected' : ''}>${esc(x.n)}</option>`).join('')}</optgroup>`).join('')}</select>
   ${si ? `<a class="btn" href="${url(sheets[si - 1].n)}" aria-label="Previous set">‹</a>` : ''}${si < sheets.length - 1 ? `<a class="btn" href="${url(sheets[si + 1].n)}" aria-label="Next set">›</a>` : ''}</div>
   <div class="row">${seg('filter', view.filter, [['all', 'All'], ['have', 'Have'], ['missing', 'Missing']])}${used.length > 1 ? seg('variant', v, [['', 'Any version'], ...used.map(x => [x, x === 'Rev Holo' ? 'Reverse holo' : x])]) : ''}</div>
+  <div class="row">${eyeBtn()}${have.length < usable.length ? '<button data-act="wantall">♡ Want all missing</button>' : ''}${bulbaLink(s, 'btn', 'Set history ↗')}</div>
   <div class="grid">${list.map(i => { const h = heads && names[i] !== prev ? `<div class="sub">${esc(prev = names[i])}</div>` : ''; return h + tile(si, i, v); }).join('')}</div>
   ${list.length ? '' : `<p class="pad">${view.filter === 'missing' ? 'Nothing missing here. Set complete!' : 'No cards marked here yet. Switch to All and tap + on the ones you have.'}</p>`}
   <details><summary>Add a card that isn't listed</summary><label class="f">Card name<input id="cn"></label><label class="f">Number<input id="cx"></label><label class="f">Note (optional)<input id="cd"></label><button data-act="addcard" class="go">Add to ${esc(s.n)}</button></details>`;
@@ -213,7 +236,7 @@ function vSearch() {
   if (!cat) return welcome();
   const kinds = ['Trainer', 'Energy', 'Grass', 'Fire', 'Water', 'Lightning', 'Psychic', 'Fighting', 'Darkness', 'Metal', 'Fairy', 'Dragon', 'Colorless'];
   main.innerHTML = `<h1>Find a card</h1><div class="row"><input id="q" class="grow" type="search" placeholder="Name, number or set, such as charizard base" aria-label="Search cards" value="${esc(view.q)}" autocomplete="off">
-  <select id="qt" aria-label="Type"><option value="">Any type</option><option value="pk"${view.qt === 'pk' ? ' selected' : ''}>All Pokémon</option>${kinds.map(k => `<option${k === view.qt ? ' selected' : ''}>${k}</option>`).join('')}</select>${seg('qs', view.qs, [['all', 'All'], ['have', 'Have'], ['missing', 'Missing']])}</div><div id="res"></div>`;
+  <select id="qt" aria-label="Type"><option value="">Any type</option><option value="pk"${view.qt === 'pk' ? ' selected' : ''}>All Pokémon</option>${kinds.map(k => `<option${k === view.qt ? ' selected' : ''}>${k}</option>`).join('')}</select>${seg('qs', view.qs, [['all', 'All'], ['have', 'Have'], ['missing', 'Missing']])}${eyeBtn()}</div><div id="res"></div>`;
   results(); if (matchMedia('(min-width:700px)').matches) $('#q').focus();
 }
 function results() {
@@ -228,6 +251,69 @@ function results() {
   out.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
   $('#res').innerHTML = `<p>${nf(n)} match${n === 1 ? '' : 'es'}${n > 120 ? ', showing the first 120' : ''}. Ones you own come first.</p><div class="grid">${out.slice(0, 120).map(x => tile(x[3], x[4], '', true)).join('')}</div>`;
   fillPhotos($('#res')); Price.watch($('#res'));
+}
+const eyeBtn = () => `<button data-act="eye" aria-pressed="${Price.on}">${Price.on ? 'Hide prices' : 'Show prices'}</button>`;
+
+/* ---------- wants list and Cardmarket ---------- */
+const wantList = only => { const L = []; sheets.forEach((s, si) => { if (!only || s.n === only) s.k.forEach((k, i) => { const n = wantQty(k); if (n) L.push([si, i, n]); }); }); return L; };
+function wantLines(L) {
+  const sum = new Map(), skipped = []; let waiting = 0;
+  for (const [si, i, n] of L) {
+    const s = sheets[si], m = Price.match(s, i), line = m ? Price.data[m[5]]?.[6] : '';
+    if (line == null) waiting++; else if (!line) skipped.push([si, i]); else sum.set(line, (sum.get(line) || 0) + n);
+  }
+  const all = [...sum].map(([t, n]) => `${n}x ${t}`), lists = []; for (let i = 0; i < all.length; i += 150) lists.push(all.slice(i, i + 150));   // Cardmarket allows 150 different cards per list
+  return { lists, skipped, waiting, merged: L.length - skipped.length - waiting - all.length };
+}
+function paintWants() {
+  const box = $('#cm'); if (!box) return;
+  const L = wantList(view.ws), x = wantLines(L);
+  const sum = L.reduce((a, [si, i, n]) => a + (Price.get(sheets[si], i, primary(sheets[si], sheets[si].c[i]))?.gbp || 0) * n, 0);
+  $('#wsum').innerHTML = `${nf(L.reduce((a, x) => a + x[2], 0))} card${L.length === 1 ? '' : 's'}${view.ws ? ` from ${esc(view.ws)}` : ''}${Price.on && sum ? `, roughly <b class="price">£${nf(Math.round(sum))}</b> at average prices` : ''}.`;
+  const key = JSON.stringify([x.lists, x.skipped, x.waiting > 0]); if (box.dataset.key === key) return; box.dataset.key = key;
+  box.innerHTML = (x.waiting ? `<p>Looking up attack names for ${nf(x.waiting)} card${x.waiting > 1 ? 's' : ''}…</p>` : '') + x.lists.map((l, i) => `<label class="f">${x.lists.length > 1 ? `List ${i + 1} of ${x.lists.length} (${l.length} cards)` : 'List to paste'}<textarea id="cm${i}" readonly rows="${Math.min(8, l.length + 1)}">${esc(l.join('\n'))}</textarea></label><button class="go" data-act="copywants" data-v="${i}">Copy${x.lists.length > 1 ? ` list ${i + 1}` : ' for Cardmarket'}</button>`).join('')
+    + (x.skipped.length ? `<p class="small">Not in the list above, as the card database has no exact match or attacks for them. Add these on Cardmarket by hand:</p><ul class="small">${x.skipped.map(([si, i]) => `<li>${esc(sheets[si].c[i][0])} (${esc(sheets[si].n)} ${esc(sheets[si].c[i][2])})</li>`).join('')}</ul>` : '');
+}
+function vWants() {
+  if (!cat) return welcome();
+  const all = wantList(), names = [...new Set(all.map(x => sheets[x[0]].n))]; if (view.ws && !names.includes(view.ws)) view.ws = '';
+  const L = wantList(view.ws);
+  if (!all.length) { main.innerHTML = '<h1>Wants list</h1><p>Nothing here yet. Tap the heart on a card you\'re missing, or open a set and choose <b>Want all missing</b>.</p><p><a class="btn go" href="#/">Go to your sets</a></p>'; return; }
+  main.innerHTML = `<h1>Wants list</h1><p id="wsum"></p>
+  <div class="row"><select id="ws" aria-label="Show wants from"><option value="">All sets</option>${names.map(n => `<option${n === view.ws ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>${eyeBtn()}<button data-act="wantcsv">Download CSV</button><button data-act="clearwants">Clear ${view.ws ? 'this set' : 'list'}</button></div>
+  <details class="cmbox" ${view.cm ? 'open' : ''}><summary>Send to Cardmarket</summary><ol><li>Copy the list below.</li><li>On Cardmarket, go to <b>Buying &gt; My Wants</b>, create a list and open it.</li><li>Choose <b>Add Deck List</b>, paste, and press the green <b>Add</b> button.</li><li>Run the <b>Shopping Wizard</b> from that list.</li></ol>
+  <p class="small"><b>Before you buy:</b> this list can't say which set you want, so Cardmarket adds each card as any version and expansion. To get the right printing, pick one set at a time above, then edit the expansion on Cardmarket.</p><div id="cm"></div></details>
+  ${names.filter(n => !view.ws || n === view.ws).map(n => `<h2>${esc(n)}</h2><div class="grid">${L.filter(x => sheets[x[0]].n === n).map(x => tile(x[0], x[1], '')).join('')}</div>`).join('')}`;
+  $('.cmbox').addEventListener('toggle', e => { view.cm = e.target.open; });
+  Price.names(L.map(([si, i]) => Price.match(sheets[si], i)?.[5]).filter(Boolean)); paintWants(); fillPhotos(main); Price.watch(main);
+}
+
+/* ---------- set history ---------- */
+const RELEASED = {"Unleashed":"2010-05-12","Undaunted":"2010-08-18","Triumphant":"2010-11-03","Base Set":"1999-01-09","Jungle":"1999-06-16","Fossil":"1999-10-10","Base Set 2":"2000-02-24","Team Rocket":"2000-04-24","Gym Heroes":"2000-08-14","Gym Challenge":"2000-10-16","Neo Genesis":"2000-12-16","Neo Discovery":"2001-06-01","Neo Revelation":"2001-09-21","Neo Destiny":"2002-02-28","Legendary Collection":"2002-05-24","Expedition":"2002-09-15","Aquapolis":"2003-01-15","Skyridge":"2003-05-12","Ruby & Sapphire":"2003-07-01","Sandstorm":"2003-09-18","Dragon":"2003-11-24","Team Magma vs Team Aqua":"2004-03-01","Hidden Legends":"2004-06-01","FireRed & LeafGreen":"2004-09-01","Team Rocket Returns":"2004-11-01","Deoxys":"2005-02-01","Emerald":"2005-05-01","Unseen Forces":"2005-08-01","Delta Species":"2005-10-31","Legend Maker":"2006-02-01","Holon Phantoms":"2006-05-01","Crystal Guardians":"2006-08-01","Dragon Frontiers":"2006-11-01","Power Keepers":"2007-02-02","Diamond & Pearl":"2007-05-01","Mysterious Treasures":"2007-08-01","Secret Wonders":"2007-11-01","Great Encounters":"2008-02-01","Majestic Dawn":"2008-05-01","Legends Awakened":"2008-08-01","Stormfront":"2008-11-01","Platinum":"2009-02-11","Rising Rivals":"2009-05-16","Supreme Victors":"2009-08-19","Arceus":"2009-11-04","HeartGold & SoulSilver":"2010-02-10","Call of Legends":"2011-02-09","Black & White":"2011-04-25","Emerging Powers":"2011-08-31","Noble Victories":"2011-11-16","Next Destinies":"2012-02-08","Dark Explorers":"2012-05-09","Dragons Exalted":"2012-08-15","Boundaries Crossed":"2012-11-07","Plasma Storm":"2013-02-06","Plasma Freeze":"2013-05-08","Plasma Blast":"2013-08-14","Legendary Treasures":"2013-11-06","XY":"2014-02-05","Flashfire":"2014-05-07","Furious Fists":"2014-08-13","Phantom Forces":"2014-11-05","Primal Clash":"2015-02-04","Double Crisis":"2015-03-25","Roaring Skies":"2015-05-06","Ancient Origins":"2015-08-12","BREAKthrough":"2015-11-04","BREAKpoint":"2016-02-03","Generations":"2016-02-22","Fates Collide":"2016-05-02","Steam Siege":"2016-08-03","Evolutions":"2016-11-02","Sun & Moon":"2017-02-03","Guardians Rising":"2017-05-05","Burning Shadows":"2017-08-05","Shining Legends":"2017-10-06","Crimson Invasion":"2017-11-03","Ultra Prism":"2018-02-02","Forbidden Light":"2018-05-04","Celestial Storm":"2018-08-03","Dragon Majesty":"2018-09-07","Lost Thunder":"2018-11-02","Team Up":"2019-02-01","Detective Pikachu":"2019-04-05","Unbroken Bonds":"2019-05-03","Unified Minds":"2019-08-02","Hidden Fates":"2019-08-23","Cosmic Eclipse":"2019-11-01","Sword & Shield":"2020-02-07","Rebel Clash":"2020-05-01","Darkness Ablaze":"2020-08-14","Champion's Path":"2020-09-25","Vivid Voltage":"2020-11-13","Shining Fates":"2021-02-19","Battle Styles":"2021-03-19","Chilling Reign":"2021-06-18","Evolving Skies":"2021-08-27","Celebrations":"2021-10-08","Fusion Strike":"2021-11-12","Brilliant Stars":"2022-02-25","Astral Radiance":"2022-05-27","Pokémon GO":"2022-07-01","Lost Origin":"2022-09-09","Silver Tempest":"2022-11-11","Crown Zenith":"2023-01-20","Scarlet & Violet":"2023-03-31","Paldea Evolved":"2023-06-09","Obsidian Flames":"2023-08-11","151":"2023-09-22","Paradox Rift":"2023-11-03","Paldean Fates":"2024-01-26","Temporal Forces":"2024-03-22","Twilight Masquerade":"2024-05-24","Shrouded Fable":"2024-08-02","Stellar Crown":"2024-09-13","Surging Sparks":"2024-11-08","Prismatic Evolutions":"2025-01-17","Journey Together":"2025-03-28","Destined Rivals":"2025-05-30","Black Bolt":"2025-07-18","White Flare":"2025-07-18","Mega Evolution":"2025-09-26","Phantasmal Flames":"2025-11-14","Ascended Heroes":"2026-01-30","Perfect Order":"2026-03-27","Chaos Rising":"2026-05-22","Pitch Black":"2026-07-17","30th Celebration":"2026-09-16","Wizards Black Star Promos":"1999-07-01","Nintendo Black Star Promos":"2003-10-01","DP Black Star Promos":"2007-05-01","HGSS Black Star Promos":"2010-02-10","BW Black Star Promos":"2011-03-01","XY Black Star Promos":"2013-10-12","SM Black Star Promos":"2017-02-03","SWSH Black Star Promos":"2019-11-15","SVP Black Star Promos":"2023-01-01","Southern Islands":"2001-07-31","Best of Game":"2002-12-01","Rumble":"2009-12-02","Dragon Vault":"2012-10-05","Kalos Starter Set":"2013-11-08","Futsal Collection":"2020-09-11","POP Series 1":"2004-09-01","POP Series 2":"2005-08-01","POP Series 3":"2006-04-01","POP Series 4":"2006-08-01","POP Series 5":"2007-03-01","POP Series 6":"2007-09-01","POP Series 7":"2008-03-01","POP Series 8":"2008-09-01","POP Series 9":"2009-03-01","Delta Reign":"2026-11-06","MEP Black Star Promos":"2025-09-26"};
+const BULBA = {   // names that differ on Bulbapedia; '' means it has no page of its own
+  Arceus: 'Platinum: Arceus (TCG)', 'Southern Islands': 'Southern Islands Collection (TCG)', 'ex Battle Stadium': 'EX Battle Stadium (TCG)', Rumble: 'Pokémon Rumble (TCG)', 'Tropical Mega Battle': 'Tropical Mega Battle',
+  'Countdown Calendar': 'Pokémon Countdown Calendar (TCG)', 'Futsal Collection': 'Pokémon Futsal (TCG)', 'Pokémon TCG Classic': 'Pokémon Trading Card Game Classic (TCG)', 'Black Bolt': 'Black Bolt & White Flare (TCG)', 'White Flare': 'Black Bolt & White Flare (TCG)',
+  'EX Trainer Kit (Blue)': 'EX Trainer Kit (TCG)', 'EX Trainer Kit (Red)': 'EX Trainer Kit (TCG)', 'EX Trainer Kit 2 (Blue)': 'EX Trainer Kit 2 (TCG)', 'EX Trainer Kit 2 (Red)': 'EX Trainer Kit 2 (TCG)',
+  'DP Trainer Kit 1 (Blue)': 'Diamond & Pearl Trainer Kit (TCG)', 'DP Trainer Kit 1 (Gold)': 'Diamond & Pearl Trainer Kit (TCG)', 'HGSS Trainer Kit (Lighting)': 'HS Trainer Kit (TCG)', 'HGSS Trainer Kit (Water)': 'HS Trainer Kit (TCG)',
+  'BW Trainer Kit (Excadrill)': 'Black & White Trainer Kit (TCG)', 'BW Trainer Kit (Zoroark)': 'Black & White Trainer Kit (TCG)', 'XY Trainer Kit (Sylveon)': 'XY Trainer Kit (TCG)', 'XY Trainer Kit (Noivern)': 'XY Trainer Kit (TCG)',
+  'XY Trainer Kit (Bisharp)': 'XY Trainer Kit: Bisharp & Wigglytuff (TCG)', 'XY Trainer Kit (Wigglytuff)': 'XY Trainer Kit: Bisharp & Wigglytuff (TCG)', 'XY Trainer Kit (Latias)': 'XY Trainer Kit: Latias & Latios (TCG)', 'XY Trainer Kit (Latios)': 'XY Trainer Kit: Latias & Latios (TCG)',
+  'XY Trainer Kit (Pikachu Libre)': 'XY Trainer Kit: Pikachu Libre & Suicune (TCG)', 'XY Trainer Kit (Suicune)': 'XY Trainer Kit: Pikachu Libre & Suicune (TCG)', 'SM Trainer Kit (Lycanroc)': 'Sun & Moon Trainer Kit: Lycanroc & Alolan Raichu (TCG)', 'SM Trainer Kit (Alolan Raichu)': 'Sun & Moon Trainer Kit: Lycanroc & Alolan Raichu (TCG)',
+  'SM Trainer Kit Alolan Sandslash': 'Sun & Moon Trainer Kit: Alolan Sandslash & Alolan Ninetales (TCG)', 'SM Trainer Kit Alolan Ninetales': 'Sun & Moon Trainer Kit: Alolan Sandslash & Alolan Ninetales (TCG)',
+  'Jumbo Cards': 'Jumbo cards (TCG)', 'Metal Cards': 'Metal cards (TCG)', 'Pre-Release': 'Prerelease cards (TCG)', 'Theme Deck Exclusives': 'Theme Deck (TCG)', 'Box Toppers': 'Box Topper (TCG)', 'Error Cards': 'Error cards', 'Uncorrected Error Cards': 'Error cards', 'Unconfirmed Error Cards': 'Error cards',
+  'Nintendo Sample': '', 'Burger King Promos': '', 'Holiday Calendar': '', 'Championship Cards': '', 'Southeast Asian League Promos': '', 'Player Reward Program': '', 'Blister Pack Exclusives': '', 'Alternative Art Cards': '', 'Additional Cards': '', 'Unconfirmed Cards': ''
+};
+function bulba(s) {
+  const pack = /Prize Packs S(\d)$/.exec(s.n);
+  const t = s.n in BULBA ? BULBA[s.n] : /^WCD/.test(s.n) ? 'World Championships Deck (TCG)' : pack ? `Play! Pokémon Prize Pack Series ${['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'][pack[1]]} (TCG)` : (s.g === 'EX series' ? 'EX ' : '') + s.n + ' (TCG)';
+  return t ? { url: 'https://bulbapedia.bulbagarden.net/wiki/' + encodeURIComponent(t.replace(/ /g, '_')).replace(/%3A/g, ':') } : { search: true, url: 'https://bulbapedia.bulbagarden.net/wiki/Special:Search?search=' + encodeURIComponent('Pokémon TCG ' + s.n) };
+}
+const bulbaLink = (s, cls, text) => `<a class="${cls}" target="_blank" rel="noopener noreferrer" href="${esc(bulba(s).url)}">${esc(text)}</a>`;
+function vHistory() {
+  if (!cat) return welcome();
+  const mine = sheets.filter(count), mode = view.home || (mine.length ? 'started' : 'all'), show = mode === 'started' ? mine : sheets;
+  main.innerHTML = `<h1>Set history</h1><p>Tap a set to read about it on Bulbapedia.</p><div class="row">${seg('home', mode, [['started', 'My sets'], ['all', 'All sets']])}</div>
+  ${[...new Set(show.map(s => s.g))].map(g => `<h2>${esc(g)}</h2><div class="sets">${show.filter(s => s.g === g).map(s => { const d = RELEASED[s.n]; return `<a class="set" target="_blank" rel="noopener noreferrer" href="${esc(bulba(s).url)}"><span class="lg">${logoImg(s)}<i class="badge" aria-hidden="true">${esc(badgeText(s.n))}</i></span><span><b>${esc(s.n)} <span aria-hidden="true">↗</span></b><span class="dim small when">${d ? new Date(d + 'T12:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : ''}${bulba(s).search ? 'Searches Bulbapedia' : ''}</span></span></a>`; }).join('')}</div>`).join('')}
+  <p class="small dim">Dates are the US release, where known. Bulbapedia is a separate, community-run site.</p>`;
 }
 function vStats() {
   if (!cat) return welcome();
@@ -289,10 +375,10 @@ function route() {
   const seen = track();
   if (lastHash != null) scrolls[lastHash] = scrollY;
   const h = location.hash || '#/', same = h === lastHash; lastHash = h;
-  const p = h.slice(2).split('/'), nav = { search: 'search', stats: 'stats', settings: 'settings', import: 'settings' }[p[0]] || 'sets';
+  const p = h.slice(2).split('/'), nav = { search: 'search', wants: 'wants', history: 'history', stats: 'stats', settings: 'settings', import: 'settings' }[p[0]] || 'sets';
   document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === nav));
   if ($('#card').open) $('#card').close();
-  const f = { set: () => { let n = ''; try { n = decodeURIComponent(p.slice(1).join('/')); } catch { } vSet(n); }, search: vSearch, stats: vStats, settings: vSettings, import: vReview }[p[0]] || vHome;
+  const f = { set: () => { let n = ''; try { n = decodeURIComponent(p.slice(1).join('/')); } catch { } vSet(n); }, search: vSearch, wants: vWants, history: vHistory, stats: vStats, settings: vSettings, import: vReview }[p[0]] || vHome;
   const y = scrollY; f(); scrollTo(0, same ? y : p[0] === 'set' && !seen ? 0 : scrolls[h] || 0);
 }
 const redraw = () => { const t = document.activeElement?.tagName; if ($('#card').open || t === 'INPUT' || location.hash.startsWith('#/import')) return; route(); };
@@ -315,7 +401,7 @@ function detail(si, i) {
   d.innerHTML = `<div class="flick">${flick.list.length > 1 && n >= 0 ? `<button data-act="prev" aria-label="Previous card"${n ? '' : ' disabled'}>‹</button><span aria-live="polite">${nf(n + 1)} of ${nf(flick.list.length)}</span><button data-act="next" aria-label="Next card"${n < flick.list.length - 1 ? '' : ' disabled'}>›</button>` : ''}<button class="x" data-act="close" aria-label="Close">×</button></div><div class="det tile have" style="content-visibility:visible"><div class="pic"><span>${esc(c[0])}<small class="dim">No picture available</small></span>${imgTag(picFor(s, i), true, c[0])}</div>
   <div><h2>${esc(c[0])}</h2><p class="dim">${esc(s.n)}${c[2] ? ' · ' + esc(c[2]) : ''}</p>${vs.map(v => `<div class="step"><span>${esc({ Have: 'Copies', 'Rev Holo': 'Reverse holo' }[v] || v)}</span><button data-act="q" data-v="${esc(v)}" data-d="-1" aria-label="One fewer">−</button><output>${qty(k, v)}</output><button data-act="q" data-v="${esc(v)}" data-d="1" aria-label="One more">+</button><div class="worth">${Price.on ? `<span data-dp="${esc(v)}">${priceHtml(s, i, v)}</span>` : ''}<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(Price.ebay(s, i, v))}">eBay sold</a></div></div>`).join('')}
   <dl>${[['Original set', c[1] !== s.n && c[1]], ['Type', c[3]], ['HP', c[4]], ['Stage', c[5]], ['Rarity', c[6]], ['Details', c[7]]].filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join('')}</dl>
-  <div class="row"><label class="btn">${mine ? 'Replace my photo' : 'Use my own photo'}<input type="file" accept="image/*" data-file="photo" hidden></label>${mine ? '<button data-act="unphoto">Remove photo</button>' : ''}${k.startsWith('custom|') ? '<button data-act="delcard">Delete this card</button>' : ''}</div></div></div>`;
+  <div class="row"><button data-act="want" aria-pressed="${wantQty(k) > 0}">${wantQty(k) ? '♥\uFE0E On your wants list' : '♡ Add to wants list'}</button><label class="btn">${mine ? 'Replace my photo' : 'Use my own photo'}<input type="file" accept="image/*" data-file="photo" hidden></label>${mine ? '<button data-act="unphoto">Remove photo</button>' : ''}${k.startsWith('custom|') ? '<button data-act="delcard">Delete this card</button>' : ''}</div></div></div>`;
   fillPhotos(d); if (!d.open) d.showModal();
   for (const x of [flick.list[n + 1], flick.list[n - 1]]) if (n >= 0 && x) { const p = picFor(sheets[x[0]], x[1]); if (p && !p.startsWith('photo:')) new Image().src = Core.urlsFor(p, true)[0]; }   // get the neighbours ready
 }
@@ -330,7 +416,7 @@ let toastT;
 function toast(msg, undo) { const t = $('#toast'); t.textContent = msg; t._u = undo; if (undo) { const b = document.createElement('button'); b.textContent = 'Undo'; b.dataset.act = 'undo'; t.append(b); } t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), undo ? 6000 : 4500); }
 function paint(si, i) {   // update one tile and the counters without redrawing the page
   const v = location.hash.startsWith('#/set/') ? view.variant : '', s = sheets[si];
-  document.querySelectorAll(`main .tile[data-s="${si}"][data-i="${i}"]`).forEach(t => { const h = owns(s, i, v), n = v ? qty(s.k[i], v) : total(s, i), b = t.querySelector('.tick'); t.classList.toggle('have', h); b.textContent = h ? (n > 1 ? n : '✓') : '+'; b.setAttribute('aria-pressed', h); });
+  document.querySelectorAll(`main .tile[data-s="${si}"][data-i="${i}"]`).forEach(t => { const h = owns(s, i, v), n = v ? qty(s.k[i], v) : total(s, i), b = t.querySelector('.tick'); t.classList.toggle('have', h); b.textContent = h ? (n > 1 ? n : '✓') : '+'; b.setAttribute('aria-pressed', h); const w = t.querySelector('.heart'), on = wantQty(s.k[i]) > 0; w.textContent = on ? '♥\uFE0E' : '♡'; w.setAttribute('aria-pressed', on); });
   if ($('#n') && view.set === s.n) { let h = 0, t = 0; s.c.forEach((c, j) => { if (v && !variants(s, c).includes(v) && !qty(s.k[j], v)) return; t++; if (owns(s, j, v)) h++; }); $('#n').textContent = nf(h); $('#p').textContent = pct(h, t); $('#b').innerHTML = bar(h, t); }
   const w = $('#worth'); if (w) w.innerHTML = Price.line(w.dataset.set ? [s] : sheets);
   document.querySelectorAll(`main .price[data-pi^="${si}~${i}~"]`).forEach(e => e.textContent = Price.tag(Price.get(s, i, Price.shown(s, i, v))));
@@ -339,6 +425,8 @@ function paint(si, i) {   // update one tile and the counters without redrawing 
 /* ================= actions ================= */
 const save = (name, text, type) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); };
 const at = el => { const t = el.closest('[data-s]'); return [+t.dataset.s, +t.dataset.i]; };
+const toCsv = rows => '\ufeff' + rows.map(r => r.map(x => { x = String(x ?? ''); if (/^[=+\-@]/.test(x)) x = "'" + x; return '"' + x.replace(/"/g, '""') + '"'; }).join(',')).join('\r\n');
+const repaint = k => { sheets.forEach((s, si) => { const i = s.k.indexOf(k); if (i >= 0) paint(si, i); }); paintWants(); };
 const Act = {
   open: b => detail(...at(b)), close: () => $('#card').close(), prev: () => step(-1), next: () => step(1),
   tick(b) {
@@ -353,6 +441,12 @@ const Act = {
   home(b) { view.home = b.dataset.v; LS.set('home', view.home); route(); }, filter(b) { view.filter = b.dataset.v; LS.set('filter', view.filter); route(); },
   variant(b) { view.variant = b.dataset.v; route(); }, qs(b) { view.qs = b.dataset.v; vSearch(); },
   look(b) { LS.set('look', b.dataset.v); applyLook(); route(); },
+  eye() { Price.on = !Price.on; LS.set('prices', Price.on); route(); if (Price.on) Price.start(); },
+  want(b) { const [si, i] = at(b), k = sheets[si].k[i]; col.want[k] = [wantQty(k) ? 0 : 1, now()]; changed(); repaint(k); if (b.closest('dialog')) { b.textContent = wantQty(k) ? '♥\uFE0E On your wants list' : '♡ Add to wants list'; b.setAttribute('aria-pressed', wantQty(k) > 0); } },
+  wantall() { const s = sheets.find(x => x.n === view.set), v = view.variant, add = s.k.filter((k, i) => !wantQty(k) && !owns(s, i, v) && (!v || variants(s, s.c[i]).includes(v))), t = now(); for (const k of add) col.want[k] = [1, t]; changed(); route(); toast(add.length ? `Added ${nf(add.length)} cards to your wants list.` : 'Those are all on your wants list already.', add.length ? () => { const u = now(); for (const k of add) col.want[k] = [0, u]; changed(); route(); } : null); },
+  clearwants() { const gone = wantList(view.ws).map(([si, i, n]) => [sheets[si].k[i], n]), t = now(); for (const [k] of gone) col.want[k] = [0, t]; changed(); route(); toast(`Cleared ${nf(gone.length)} cards.`, () => { const u = now(); for (const [k, n] of gone) col.want[k] = [n, u]; changed(); route(); }); },
+  async copywants(b) { const t = $('#cm' + b.dataset.v); try { await navigator.clipboard.writeText(t.value); toast('Copied. Paste it into Add Deck List on Cardmarket.'); } catch { t.focus(); t.select(); toast('Select the text and copy it.'); } },
+  wantcsv() { const out = [['Quantity', 'Name', 'Set', 'Number', 'Original set', 'Rarity', 'Details', 'Estimated price each (GBP)', 'Cardmarket text']]; for (const [si, i, n] of wantList(view.ws)) { const s = sheets[si], c = s.c[i], m = Price.match(s, i); out.push([n, c[0], s.n, c[2], c[1], c[6], c[7], Price.get(s, i, primary(s, c))?.gbp.toFixed(2) ?? '', m && Price.data[m[5]]?.[6] || '']); } save('wants-list.csv', toCsv(out), 'text/csv'); },
   back() { history.back(); }, fwd() { history.forward(); },
   sync() { LS.get('gh', {}).token ? Sync.now(true) : location.hash = '#/settings'; },
   async connect(b) {
@@ -393,7 +487,7 @@ const Act = {
   delcard() { const [si, i] = [+$('#card').dataset.s, +$('#card').dataset.i], k = sheets[si].k[i], id = k.slice(7), old = col.custom[id][0]; col.custom[id] = [null, now()]; rebuild(); changed(); $('#card').close(); route(); toast('Card deleted.', () => { col.custom[id] = [old, now()]; rebuild(); changed(); route(); }); },
   unphoto() { const [si, i] = [+$('#card').dataset.s, +$('#card').dataset.i]; col.img[sheets[si].k[i]] = ['', now()]; changed(); detail(si, i); route2(); },
   backup: () => save(`card-binder-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ app: 'card-binder', col, cat }), 'application/json'),
-  csv(b) { const have = b.dataset.v === 'have', q = x => { x = String(x ?? ''); if (/^[=+\-@]/.test(x)) x = "'" + x; return '"' + x.replace(/"/g, '""') + '"'; }, out = [['Set', 'Number', 'Name', 'Original set', 'Version', 'Quantity', 'Rarity', 'Details', 'Estimated price each (GBP)']]; for (const s of sheets) { if (!have && !count(s)) continue; s.c.forEach((c, i) => { const base = [s.n, c[2], c[0], c[1]]; if (have) for (const v of s.cols) { const n = qty(s.k[i], v); if (n) out.push([...base, v, n, c[6], c[7], Price.get(s, i, v)?.gbp.toFixed(2) ?? '']); } if (!have && !owns(s, i)) out.push([...base, '', 0, c[6], c[7], Price.get(s, i, primary(s, c))?.gbp.toFixed(2) ?? '']); }); } save(`cards-${b.dataset.v}.csv`, '\ufeff' + out.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); }
+  csv(b) { const have = b.dataset.v === 'have', out = [['Set', 'Number', 'Name', 'Original set', 'Version', 'Quantity', 'Rarity', 'Details', 'Estimated price each (GBP)']]; for (const s of sheets) { if (!have && !count(s)) continue; s.c.forEach((c, i) => { const base = [s.n, c[2], c[0], c[1]]; if (have) for (const v of s.cols) { const n = qty(s.k[i], v); if (n) out.push([...base, v, n, c[6], c[7], Price.get(s, i, v)?.gbp.toFixed(2) ?? '']); } if (!have && !owns(s, i)) out.push([...base, '', 0, c[6], c[7], Price.get(s, i, primary(s, c))?.gbp.toFixed(2) ?? '']); }); } save(`cards-${b.dataset.v}.csv`, toCsv(out), 'text/csv'); }
 };
 const route2 = () => { const d = $('#card').open; if (d) { const y = scrollY, h = location.hash; if (h.startsWith('#/set/')) vSet(view.set); scrollTo(0, y); } };
 const fromTcg = s => ix.bySet[s.id].map(x => [x[4], s.name, x[3], '', '', '', '', '', 3]);
@@ -405,6 +499,7 @@ document.addEventListener('input', e => { if (e.target.id === 'q') { view.q = e.
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'jump') location.hash = url(t.value);
+  if (t.id === 'ws') { view.ws = t.value; route(); }
   if (t.id === 'qt') { view.qt = t.value; results(); }
   if (t.id === 'pon') { Price.on = t.checked; LS.set('prices', Price.on); if (Price.on) Price.start(); }
   if (t.dataset.imp) tally();
