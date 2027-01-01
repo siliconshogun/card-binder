@@ -1,4 +1,5 @@
 'use strict';
+const VERSION = 7;
 /* ================= storage (this device) ================= */
 const DB = (() => {
   const open = new Promise((ok, no) => { const r = indexedDB.open('card-binder', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -259,7 +260,7 @@ function vSettings() {
   <h2>Prices</h2><label class="row"><input type="checkbox" id="pon" ${Price.on ? 'checked' : ''}> Show estimated prices</label><p class="small dim">Prices are Cardmarket's 30-day average in euros, or a US average where that's missing or looks more reliable, converted to pounds${Price.fx?.at ? ` at the ${new Date(Price.fx.at).toLocaleDateString('en-GB')} rate` : ' at an approximate rate'}. They're for ungraded cards, refresh weekly, and can mix conditions and printings, so treat totals as a rough guide.</p>
   <h2>Backups</h2><div class="row"><button data-act="backup">Download backup</button><label class="btn">Restore backup<input type="file" accept=".json" data-file="json" hidden></label><button data-act="csv" data-v="have">Owned cards (CSV)</button><button data-act="csv" data-v="missing">Missing cards (CSV)</button></div><p class="small dim">The missing list covers only sets you've started.</p>
   ${lost.length ? `<h2>Cards no longer in your list</h2><p>These were marked as owned, but the latest spreadsheet doesn't have a matching row. Nothing has been deleted.</p><ul>${lost.slice(0, 200).map(([k]) => { const p = k.split('\t')[0].split('|'); return `<li>${esc([p[0], p[1], p[2], p[3], p[4]].filter(Boolean).join(' · '))}</li>`; }).join('')}</ul>` : ''}
-  <p class="small dim">Exchange rates: Frankfurter (frankfurter.dev). Card data and pictures come from TCGdex, with backup pictures from the Pokémon TCG API and Scrydex. The checklist is by MasterEmerald. This is a personal, unofficial tool and isn't connected to The Pokémon Company or Nintendo.</p>`;
+  <p class="small">Card Binder version ${VERSION}</p><p class="small dim">Exchange rates: Frankfurter (frankfurter.dev). Card data and pictures come from TCGdex, with backup pictures from the Pokémon TCG API and Scrydex. The checklist is by MasterEmerald. This is a personal, unofficial tool and isn't connected to The Pokémon Company or Nintendo.</p>`;
 }
 function vReview() {
   if (!pend) { location.replace('#/settings'); return; }
@@ -324,7 +325,7 @@ $('#card').addEventListener('close', () => {   // come back to the card you ende
 $('#card').addEventListener('keydown', e => { if (e.altKey || e.ctrlKey || e.metaKey) return; if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); } if (e.key === 'ArrowRight') { e.preventDefault(); step(1); } });
 let touch = null;
 $('#card').addEventListener('touchstart', e => { touch = e.touches.length === 1 ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
-$('#card').addEventListener('touchend', e => { if (!touch) return; const x = e.changedTouches[0].clientX - touch[0], y = e.changedTouches[0].clientY - touch[1]; touch = null; if (Math.abs(x) > 50 && Math.abs(x) > 2 * Math.abs(y)) step(x < 0 ? 1 : -1); }, { passive: true });
+$('#card').addEventListener('touchend', e => { if (!touch) return; const x = e.changedTouches[0].clientX - touch[0], y = e.changedTouches[0].clientY - touch[1]; touch = null; if (Math.abs(x) > 45 && Math.abs(x) > 1.3 * Math.abs(y)) step(x < 0 ? 1 : -1); }, { passive: true });
 let toastT;
 function toast(msg, undo) { const t = $('#toast'); t.textContent = msg; t._u = undo; if (undo) { const b = document.createElement('button'); b.textContent = 'Undo'; b.dataset.act = 'undo'; t.append(b); } t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), undo ? 6000 : 4500); }
 function paint(si, i) {   // update one tile and the counters without redrawing the page
@@ -492,5 +493,12 @@ addEventListener('online', () => Sync.now());
   navigator.storage?.persist?.();
   loadTcg().then(() => { updateAdded(); redraw(); return Price.start(); }).catch(() => { if (!tcg && cat) toast("Couldn't reach the card database, so pictures will appear later."); });
   Sync.now();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    const had = !!navigator.serviceWorker.controller; let ready = false;
+    const swap = () => { if (ready && !$('#card').open && !pend && !/INPUT|SELECT/.test(document.activeElement?.tagName)) { ready = false; location.reload(); } };
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had) { ready = true; swap(); } });   // a new version has arrived
+    $('#card').addEventListener('close', swap); addEventListener('hashchange', swap);
+    const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => null);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg?.update().catch(() => { }); });
+  }
 })();
