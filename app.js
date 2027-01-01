@@ -106,6 +106,7 @@ const Price = (() => {
   function paintSoon() { paintT ??= setTimeout(() => {
     paintT = null;
     document.querySelectorAll('.price[data-pi]').forEach(e => { const [si, i, v] = e.dataset.pi.split('~'), s = sheets[si]; if (s?.c[i]) e.textContent = o.tag(o.get(s, +i, v || o.shown(s, +i, ''))); });
+    const d = $('#card'); if (d.open) { const s = sheets[d.dataset.s]; d.querySelectorAll('[data-dp]').forEach(e => e.innerHTML = priceHtml(s, +d.dataset.i, e.dataset.dp)); }
     const w = $('#worth'); if (w) w.innerHTML = o.line(w.dataset.set ? sheets.filter(s => s.n === w.dataset.set) : sheets);
   }, 700); }
   async function one(id) {
@@ -261,7 +262,7 @@ function vSettings() {
   <p class="small dim">Exchange rates: Frankfurter (frankfurter.dev). Card data and pictures come from TCGdex, with backup pictures from the Pokémon TCG API and Scrydex. The checklist is by MasterEmerald. This is a personal, unofficial tool and isn't connected to The Pokémon Company or Nintendo.</p>`;
 }
 function vReview() {
-  if (!pend) { location.hash = '#/settings'; return; }
+  if (!pend) { location.replace('#/settings'); return; }
   const L = Object.entries(pend.marks), skip = n => col.skip[n]?.[0] ?? n === 'Ruby & Sapphire', first = !Object.values(col.q).some(x => x[0]);
   const total = pend.sheets.reduce((a, s) => a + s.c.length, 0);
   main.innerHTML = `<h1>Check the import</h1><p>Read ${nf(total)} cards across ${pend.sheets.length} tabs. ${L.length} tabs have cards marked as yours. Untick any you don't want to bring in.</p>
@@ -273,28 +274,57 @@ function vReview() {
 }
 function tally() { let n = 0; for (const b of main.querySelectorAll('[data-imp]:checked')) n += new Set(pend.marks[b.dataset.imp].map(x => x[0])).size; $('#it').innerHTML = `<b>${nf(n)} cards</b> will be marked as owned.`; }
 
-const scrolls = {}; let lastHash;
+const scrolls = {}; let lastHash, pos = -1;
+history.scrollRestoration = 'manual';
+// Numbers each page visited, so Back and Forward know when there is somewhere to go
+function track() {
+  const st = history.state?.i, seen = st != null;
+  let max = 0; try { max = +sessionStorage.getItem('cb-max') || 0; } catch { }
+  if (seen) pos = st; else { pos++; max = pos; history.replaceState({ i: pos }, ''); try { sessionStorage.setItem('cb-max', max); } catch { } }
+  $('#back').disabled = pos <= 0; $('#fwd').disabled = pos >= max;
+  return seen;
+}
 function route() {
+  const seen = track();
   if (lastHash != null) scrolls[lastHash] = scrollY;
   const h = location.hash || '#/', same = h === lastHash; lastHash = h;
   const p = h.slice(2).split('/'), nav = { search: 'search', stats: 'stats', settings: 'settings', import: 'settings' }[p[0]] || 'sets';
   document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === nav));
   if ($('#card').open) $('#card').close();
   const f = { set: () => { let n = ''; try { n = decodeURIComponent(p.slice(1).join('/')); } catch { } vSet(n); }, search: vSearch, stats: vStats, settings: vSettings, import: vReview }[p[0]] || vHome;
-  const y = scrollY; f(); scrollTo(0, same ? y : p[0] === 'set' ? 0 : scrolls[h] || 0);
+  const y = scrollY; f(); scrollTo(0, same ? y : p[0] === 'set' && !seen ? 0 : scrolls[h] || 0);
 }
 const redraw = () => { const t = document.activeElement?.tagName; if ($('#card').open || t === 'INPUT' || location.hash.startsWith('#/import')) return; route(); };
 
+let flick = { list: [], hash: '', moved: false };   // the cards on the page behind, in the order shown
+const flickAt = () => { const d = $('#card'); return flick.list.findIndex(x => x[0] === +d.dataset.s && x[1] === +d.dataset.i); };
+function step(by) {
+  const to = flick.list[flickAt() + by]; if (!to || !$('#card').open) return;
+  const act = document.activeElement?.dataset?.act; flick.moved = true;
+  detail(...to); $('#card').scrollTop = 0;
+  if (act === 'prev' || act === 'next') { const b = $(`#card [data-act=${act}]`); (b.disabled ? $(`#card [data-act=${act === 'prev' ? 'next' : 'prev'}]`) : b).focus(); }
+}
+const priceHtml = (s, i, v) => { const p = Price.get(s, i, v), m = Price.match(s, i); return p ? `<b class="price">${Price.fmt(p)}</b> <span class="dim">${p.from === 'us' ? 'US average, converted' : 'Cardmarket 30-day average'}</span>` : `<span class="dim">${m && !Price.data[m[5]] && Price.left ? 'Checking price…' : 'No price available'}</span>`; };
 function detail(si, i) {
+  if (!$('#card').open) flick = { list: [...document.querySelectorAll('main .tile[data-s]')].map(t => [+t.dataset.s, +t.dataset.i]), hash: location.hash, moved: false };
   const s = sheets[si], c = s.c[i], d = $('#card'), k = s.k[i], mine = col.img[k]?.[0];
   d.dataset.s = si; d.dataset.i = i;
+  const n = flickAt(), m = Price.match(s, i); if (m) Price.want([m[5]], true);
   const vs = [...new Set([...variants(s, c), ...s.cols.filter(v => qty(k, v))])];
-  d.innerHTML = `<button class="x" data-act="close" aria-label="Close">×</button><div class="det tile have" style="content-visibility:visible"><div class="pic"><span>${esc(c[0])}<small class="dim">No picture available</small></span>${imgTag(picFor(s, i), true, c[0])}</div>
-  <div><h2>${esc(c[0])}</h2><p class="dim">${esc(s.n)}${c[2] ? ' · ' + esc(c[2]) : ''}</p>${vs.map(v => `<div class="step"><span>${esc({ Have: 'Copies', 'Rev Holo': 'Reverse holo' }[v] || v)}</span><button data-act="q" data-v="${esc(v)}" data-d="-1" aria-label="One fewer">−</button><output>${qty(k, v)}</output><button data-act="q" data-v="${esc(v)}" data-d="1" aria-label="One more">+</button><div class="worth">${Price.on ? `<span>${(p => p ? `<b class="price">${Price.fmt(p)}</b> <span class="dim">${p.from === 'us' ? 'US average, converted' : 'Cardmarket 30-day average'}</span>` : '<span class="dim">No price available</span>')(Price.get(s, i, v))}</span>` : ''}<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(Price.ebay(s, i, v))}">eBay sold</a></div></div>`).join('')}
+  d.innerHTML = `<div class="flick">${flick.list.length > 1 && n >= 0 ? `<button data-act="prev" aria-label="Previous card"${n ? '' : ' disabled'}>‹</button><span aria-live="polite">${nf(n + 1)} of ${nf(flick.list.length)}</span><button data-act="next" aria-label="Next card"${n < flick.list.length - 1 ? '' : ' disabled'}>›</button>` : ''}<button class="x" data-act="close" aria-label="Close">×</button></div><div class="det tile have" style="content-visibility:visible"><div class="pic"><span>${esc(c[0])}<small class="dim">No picture available</small></span>${imgTag(picFor(s, i), true, c[0])}</div>
+  <div><h2>${esc(c[0])}</h2><p class="dim">${esc(s.n)}${c[2] ? ' · ' + esc(c[2]) : ''}</p>${vs.map(v => `<div class="step"><span>${esc({ Have: 'Copies', 'Rev Holo': 'Reverse holo' }[v] || v)}</span><button data-act="q" data-v="${esc(v)}" data-d="-1" aria-label="One fewer">−</button><output>${qty(k, v)}</output><button data-act="q" data-v="${esc(v)}" data-d="1" aria-label="One more">+</button><div class="worth">${Price.on ? `<span data-dp="${esc(v)}">${priceHtml(s, i, v)}</span>` : ''}<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(Price.ebay(s, i, v))}">eBay sold</a></div></div>`).join('')}
   <dl>${[['Original set', c[1] !== s.n && c[1]], ['Type', c[3]], ['HP', c[4]], ['Stage', c[5]], ['Rarity', c[6]], ['Details', c[7]]].filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join('')}</dl>
   <div class="row"><label class="btn">${mine ? 'Replace my photo' : 'Use my own photo'}<input type="file" accept="image/*" data-file="photo" hidden></label>${mine ? '<button data-act="unphoto">Remove photo</button>' : ''}${k.startsWith('custom|') ? '<button data-act="delcard">Delete this card</button>' : ''}</div></div></div>`;
   fillPhotos(d); if (!d.open) d.showModal();
+  for (const x of [flick.list[n + 1], flick.list[n - 1]]) if (n >= 0 && x) { const p = picFor(sheets[x[0]], x[1]); if (p && !p.startsWith('photo:')) new Image().src = Core.urlsFor(p, true)[0]; }   // get the neighbours ready
 }
+$('#card').addEventListener('close', () => {   // come back to the card you ended on
+  if (flick.moved && flick.hash === location.hash) document.querySelector(`main .tile[data-s="${$('#card').dataset.s}"][data-i="${$('#card').dataset.i}"]`)?.scrollIntoView({ block: 'center' });
+});
+$('#card').addEventListener('keydown', e => { if (e.altKey || e.ctrlKey || e.metaKey) return; if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); } if (e.key === 'ArrowRight') { e.preventDefault(); step(1); } });
+let touch = null;
+$('#card').addEventListener('touchstart', e => { touch = e.touches.length === 1 ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
+$('#card').addEventListener('touchend', e => { if (!touch) return; const x = e.changedTouches[0].clientX - touch[0], y = e.changedTouches[0].clientY - touch[1]; touch = null; if (Math.abs(x) > 50 && Math.abs(x) > 2 * Math.abs(y)) step(x < 0 ? 1 : -1); }, { passive: true });
 let toastT;
 function toast(msg, undo) { const t = $('#toast'); t.textContent = msg; t._u = undo; if (undo) { const b = document.createElement('button'); b.textContent = 'Undo'; b.dataset.act = 'undo'; t.append(b); } t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), undo ? 6000 : 4500); }
 function paint(si, i) {   // update one tile and the counters without redrawing the page
@@ -309,7 +339,7 @@ function paint(si, i) {   // update one tile and the counters without redrawing 
 const save = (name, text, type) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); };
 const at = el => { const t = el.closest('[data-s]'); return [+t.dataset.s, +t.dataset.i]; };
 const Act = {
-  open: b => detail(...at(b)), close: () => $('#card').close(),
+  open: b => detail(...at(b)), close: () => $('#card').close(), prev: () => step(-1), next: () => step(1),
   tick(b) {
     const [si, i] = at(b), s = sheets[si], k = s.k[i], v = (location.hash.startsWith('#/set/') && view.variant) || primary(s, s.c[i]), was = qty(k, v);
     if (!was && owns(s, i, location.hash.startsWith('#/set/') ? view.variant : '')) return detail(si, i);
@@ -322,6 +352,7 @@ const Act = {
   home(b) { view.home = b.dataset.v; LS.set('home', view.home); route(); }, filter(b) { view.filter = b.dataset.v; LS.set('filter', view.filter); route(); },
   variant(b) { view.variant = b.dataset.v; route(); }, qs(b) { view.qs = b.dataset.v; vSearch(); },
   look(b) { LS.set('look', b.dataset.v); applyLook(); route(); },
+  back() { history.back(); }, fwd() { history.forward(); },
   sync() { LS.get('gh', {}).token ? Sync.now(true) : location.hash = '#/settings'; },
   async connect(b) {
     const repo = $('#gr').value.trim().replace(/^https:\/\/github\.com\//i, '').replace(/(\.git)?\/?$/, ''), token = $('#gt').value.trim() || LS.get('gh', {}).token;

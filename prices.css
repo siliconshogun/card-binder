@@ -3,3 +3,12 @@
 #worth:empty{display:none}
 .top{padding-left:1.6em;max-width:640px}.top li{padding:5px 0}.top .price{float:right;margin-left:12px;font-variant-numeric:tabular-nums}
 .top a{color:inherit}
+header .hist{display:flex;gap:4px}
+header .hist button{width:44px;padding:0;font-size:20px;border:0;color:inherit;background:rgba(0,0,0,.22)}
+header .hist button:disabled{opacity:.35}
+@media(max-width:700px){header{gap:10px}header .hist{margin-left:auto}}
+dialog .flick{position:sticky;top:-20px;z-index:3;display:flex;align-items:center;gap:8px;margin:-20px -20px 10px;padding:10px 20px;background:var(--panel,var(--bg))}
+dialog .flick button{width:52px;padding:0;font-size:24px;line-height:1}
+dialog .flick span{min-width:92px;text-align:center;font-variant-numeric:tabular-nums}
+dialog .flick .x{position:static;float:none;width:44px;margin-left:auto}
+dialog{touch-action:pan-y pinch-zoom}
