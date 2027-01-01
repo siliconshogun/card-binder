@@ -21,3 +21,4 @@ dialog{touch-action:pan-y pinch-zoom}
 textarea{display:block;width:100%;max-width:640px;margin-top:4px;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;font-weight:400;color:inherit;background:var(--panel,var(--bg));border:1px solid var(--line);border-radius:8px;padding:10px}
 .cmbox ol{padding-left:1.4em;max-width:68ch}.cmbox li{padding:3px 0}.set .when{display:block}
 @media(max-width:700px){header nav{gap:0;padding-inline:4px}header nav a{padding:10px 5px;font-size:14px;letter-spacing:-.01em}.tile .tick,.tile .heart{width:38px;height:38px;min-height:0}}
+.seg button{flex:none}

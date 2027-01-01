@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 10;
+const VERSION = 11;
 /* ================= storage (this device) ================= */
 const DB = (() => {
   const open = new Promise((ok, no) => { const r = indexedDB.open('card-binder', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -219,21 +219,40 @@ const tile = (si, i, v, showSet) => {
 function vSet(name) {
   const si = sheets.findIndex(s => s.n === name), s = sheets[si];
   if (!s) { main.innerHTML = cat ? '<h1>Set not found</h1><p><a href="#/">Back to all sets</a></p>' : ''; if (!cat) welcome(); return; }
-  if (view.set !== name) { view.set = name; view.variant = ''; }
+  if (view.set !== name) { view.set = name; view.variant = ''; view.sq = ''; }
   const v = view.variant, usable = s.c.map((c, i) => i).filter(i => !v || variants(s, s.c[i]).includes(v) || qty(s.k[i], v));
-  const have = usable.filter(i => owns(s, i, v)), list = usable.filter(i => view.filter === 'all' || owns(s, i, v) === (view.filter === 'have'));
-  const used = s.cols.filter((x, b) => s.c.some(c => c[8] >> b & 1)), names = s.c.map(c => c[1]), runs = names.filter((n, i) => n !== names[i - 1]).length, heads = runs > 1 && runs === new Set(names).size && runs < 25;
-  let prev = null;
+  const have = usable.filter(i => owns(s, i, v));
+  const used = s.cols.filter((x, b) => s.c.some(c => c[8] >> b & 1));
   main.innerHTML = `${logoImg(s, 'logo')}<h1>${esc(s.n)}</h1>
   <p><b id="n">${nf(have.length)}</b> of ${nf(usable.length)} ${v ? esc(v) + ' ' : ''}cards (<span id="p">${pct(have.length, usable.length)}</span>%)</p><div id="b" style="max-width:480px">${bar(have.length, usable.length)}</div><p id="worth" data-set="${esc(s.n)}">${Price.line([s])}</p>
   <div class="row"><select id="jump" class="grow" aria-label="Go to set" style="max-width:340px">${[...new Set(sheets.map(x => x.g))].map(g => `<optgroup label="${esc(g)}">${sheets.filter(x => x.g === g).map(x => `<option${x.n === s.n ? ' selected' : ''}>${esc(x.n)}</option>`).join('')}</optgroup>`).join('')}</select>
   ${si ? `<a class="btn" href="${url(sheets[si - 1].n)}" aria-label="Previous set">‹</a>` : ''}${si < sheets.length - 1 ? `<a class="btn" href="${url(sheets[si + 1].n)}" aria-label="Next set">›</a>` : ''}</div>
   <div class="row">${seg('filter', view.filter, [['all', 'All'], ['have', 'Have'], ['missing', 'Missing']])}${used.length > 1 ? seg('variant', v, [['', 'Any version'], ...used.map(x => [x, x === 'Rev Holo' ? 'Reverse holo' : x])]) : ''}</div>
   <div class="row">${eyeBtn()}${have.length < usable.length ? '<button data-act="wantall">♡ Want all missing</button>' : ''}${bulbaLink(s, 'btn', 'Set history ↗')}</div>
-  <div class="grid">${list.map(i => { const h = heads && names[i] !== prev ? `<div class="sub">${esc(prev = names[i])}</div>` : ''; return h + tile(si, i, v); }).join('')}</div>
-  ${list.length ? '' : `<p class="pad">${view.filter === 'missing' ? 'Nothing missing here. Set complete!' : 'No cards marked here yet. Switch to All and tap + on the ones you have.'}</p>`}
+  <div class="row"><input id="sq" class="grow" type="search" enterkeyhint="search" style="max-width:480px" placeholder="Search this set by name or number" aria-label="Search ${esc(s.n)} by name or number" value="${esc(view.sq)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+  <div id="sg"></div>
   <details><summary>Add a card that isn't listed</summary><label class="f">Card name<input id="cn"></label><label class="f">Number<input id="cx"></label><label class="f">Note (optional)<input id="cd"></label><button data-act="addcard" class="go">Add to ${esc(s.n)}</button></details>`;
-  fillPhotos(main); Price.watch(main);
+  setGrid();
+}
+// Does a card match what was typed? Every word must match. A plain number means that exact card number.
+function matches(c, words) {
+  const name = Core.plain(c[0]), num = Core.numNorm(c[2]).toLowerCase(), digits = num.replace(/^[a-z]+/, '').replace(/^0+/, '');
+  return words.every(w => {
+    if (name.includes(w)) return true;
+    const n = Core.numNorm(w).toLowerCase(); if (!n) return false;
+    return /^\d+$/.test(n) ? n === num || n === digits || (n.length === 4 && c[1].includes(n)) : /\d/.test(n) ? num.startsWith(n) : Core.plain(c[1]).includes(w) || (num.startsWith(n) && /^[a-z]+\d/.test(num));
+  });
+}
+function setGrid() {   // the cards on a set page; redrawn on its own while you type
+  const si = sheets.findIndex(s => s.n === view.set), s = sheets[si], v = view.variant, words = Core.plain(view.sq).replace(/#/g, ' ').split(/\s+/).filter(Boolean);
+  const found = s.c.map((c, i) => i).filter(i => (!v || variants(s, s.c[i]).includes(v) || qty(s.k[i], v)) && (!words.length || matches(s.c[i], words)));
+  const list = found.filter(i => view.filter === 'all' || owns(s, i, v) === (view.filter === 'have'));
+  const names = s.c.map(c => c[1]), runs = names.filter((n, i) => n !== names[i - 1]).length, heads = runs > 1 && runs === new Set(names).size && runs < 25;
+  let prev = null, none = '';
+  if (!list.length) none = words.length ? (found.length ? `<p class="pad">No match among the cards you ${view.filter === 'have' ? 'have' : "'re missing"}, but ${nf(found.length)} in the whole set. <button data-act="filter" data-v="all">Show ${found.length > 1 ? 'them' : 'it'}</button></p>` : `<p class="pad">No cards in ${esc(s.n)} match that. Try part of a name, or just the number.</p>`)
+    : `<p class="pad">${view.filter === 'missing' ? 'Nothing missing here. Set complete!' : 'No cards marked here yet. Switch to All and tap + on the ones you have.'}</p>`;
+  $('#sg').innerHTML = `${words.length && list.length ? `<p class="small dim" role="status">${nf(list.length)} match${list.length > 1 ? 'es' : ''}</p>` : ''}<div class="grid">${list.map(i => { const h = heads && names[i] !== prev ? `<div class="sub">${esc(prev = names[i])}</div>` : ''; return h + tile(si, i, v); }).join('')}</div>${none}`;
+  fillPhotos($('#sg')); Price.watch($('#sg'));
 }
 function vSearch() {
   if (!cat) return welcome();
@@ -498,7 +517,8 @@ function saveCat() { cat.stamp = now(); DB.set('cat', cat); LS.set('catDirty', t
 function updateAdded() { let ch = false; for (const s of cat?.sheets || []) if (s.tcg && ix?.bySet[s.tcg]?.length > s.c.length) { s.c = fromTcg({ id: s.tcg, name: s.n }); ch = true; } if (ch) saveCat(); }
 
 document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b) return Act[b.dataset.act]?.(b); if (e.target === $('#card')) $('#card').close(); });
-document.addEventListener('input', e => { if (e.target.id === 'q') { view.q = e.target.value; clearTimeout(results.t); results.t = setTimeout(() => $('#res') && results(), 180); } });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.target.id === 'sq' || e.target.id === 'q')) e.target.blur(); });   // puts the phone keyboard away
+document.addEventListener('input', e => { if (e.target.id === 'sq') { view.sq = e.target.value; clearTimeout(setGrid.t); setGrid.t = setTimeout(() => $('#sg') && setGrid(), 120); } if (e.target.id === 'q') { view.q = e.target.value; clearTimeout(results.t); results.t = setTimeout(() => $('#res') && results(), 180); } });
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'jump') location.hash = url(t.value);
