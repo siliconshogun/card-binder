@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 11;
+const VERSION = 14;
 /* ================= storage (this device) ================= */
 const DB = (() => {
   const open = new Promise((ok, no) => { const r = indexedDB.open('card-binder', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -29,27 +29,52 @@ const now = () => Date.now();
 
 const qty = (k, v) => col.q[k + '\t' + v]?.[0] || 0;
 const variants = (s, c) => { const a = s.cols.filter((v, i) => c[8] >> i & 1); return a.length ? a : [s.cols.includes('Unlimited') ? 'Unlimited' : s.cols[0]]; };
+const vName = (s, v) => ({ Have: 'Copies', 'Rev Holo': 'Reverse holo' })[v] || v;
 const primary = (s, c) => { const v = variants(s, c); return v.find(x => x === 'Unlimited' || x === 'Have') || v[0]; };
 const total = (s, i) => s.cols.reduce((n, v) => n + qty(s.k[i], v), 0);
 const owns = (s, i, v) => v ? qty(s.k[i], v) > 0 : s.cols.some(x => qty(s.k[i], x) > 0);
 const count = s => { let h = 0; for (let i = 0; i < s.c.length; i++) if (owns(s, i)) h++; return h; };
 
+// McDonald's 2013 came out only in French, so the checklist and the English database leave it out.
+// English name, French name, type, HP, stage, the card it reprints (shown as its picture), text for Cardmarket
+const MCD13 = [["Leafeon", "Phyllali", "Grass", "90", "Stage 1", "bw5/6", "Leafeon [Quick Attack | Energy Assist]"],
+  ["Flareon", "Pyroli", "Fire", "90", "Stage 1", "bw5/12", "Flareon [Sand-Attack | Fire Slash]"],
+  ["Vaporeon", "Aquali", "Water", "110", "Stage 1", "bw5/25", "Vaporeon [Muddy Water | Spiral Drain]"],
+  ["Glaceon", "Givrali", "Water", "90", "Stage 1", "bw5/30", "Glaceon [Quick Attack | Reflect Energy]"],
+  ["Pikachu", "Pikachu", "Lightning", "60", "Basic", "bw4/39", "Pikachu [Thundershock | Tail Whap]"],
+  ["Jolteon", "Voltali", "Lightning", "90", "Stage 1", "bw5/37", "Jolteon [Electrigun | Pin Missile]"],
+  ["Espeon", "Mentali", "Psychic", "90", "Stage 1", "bw5/48", "Espeon [Solar Revelation | Psy Report]"],
+  ["Timburr", "Charpenti", "Fighting", "70", "Basic", "bw1/59", "Timburr [Low Kick | Pound]"],
+  ["Umbreon", "Noctali", "Darkness", "100", "Stage 1", "bw5/61", "Umbreon [Confuse Ray | Shadow Shutdown]"],
+  ["Scraggy", "Baggiguane", "Darkness", "60", "Basic", "bw5/67", "Scraggy [Rising Lunge]"],
+  ["Zorua", "Zorua", "Darkness", "50", "Basic", "bw2/66", "Zorua [Ram | Rising Lunge]"],
+  ["Eevee", "Évoli", "Colorless", "60", "Basic", "bw5/83", "Eevee [Surprise Attack]"]];
+const YEAR13 = "McDonald's Collection 2013", is13 = c => c[1] === YEAR13 && c[7].startsWith('French: ');
+function with13(s) {   // slots the 12 cards in after 2012
+  if (s.n !== "McDonald's Collection" || s.c.some(c => c[1] === YEAR13)) return s;
+  const at = s.c.map(c => /201[12]$/.test(c[1])).lastIndexOf(true), c = s.c.slice();
+  c.splice(at + 1, 0, ...MCD13.map((m, i) => [m[0], YEAR13, String(i + 1), m[2], m[3], m[4], '', `French: ${m[1]} (Holofoil)`, 1 << Math.max(0, s.cols.indexOf('Have'))]));
+  return { ...s, c };
+}
 function rebuild() {
   const extra = {};
   for (const [id, [c]] of Object.entries(col.custom)) if (c) (extra[c.s] ??= []).push([id, c]);
-  sheets = (cat?.sheets || []).map(s => {
+  sheets = (cat?.sheets || []).map(raw => {
+    const s = with13(raw);
     const k = Core.keysFor(s), c = s.c.slice();
     for (const [id, x] of extra[s.n] || []) { c.push([x.name, s.n, x.num, '', '', '', 'Added by hand', x.desc || '', 1 << Math.max(0, s.cols.findIndex(v => v === 'Unlimited' || v === 'Have'))]); k.push('custom|' + id); }
     return { ...s, c, k };
   });
 }
 const wantQty = k => col.want[k]?.[0] || 0;
+const ordQty = k => col.ord[k]?.[0] || 0;
 function setQty(k, v, n) {
-  const more = n - qty(k, v), want = wantQty(k);
-  col.q[k + '\t' + v] = [n, now()];
-  if (more > 0 && want) {   // got one: take it off the wants list
-    col.want[k] = [Math.max(0, want - more), now()];
-    toast('Also taken off your wants list.', () => { col.want[k] = [want, now()]; changed(); repaint(k); });
+  const more = n - qty(k, v), want = col.want[k], ord = col.ord[k], t = now(), off = [];
+  col.q[k + '\t' + v] = [n, t];
+  if (more > 0) {   // got one: tidy the orders and wants lists
+    if (ord?.[0]) { col.ord[k] = [Math.max(0, ord[0] - more), t, ord[2]]; off.push('orders'); }
+    if (want?.[0]) { col.want[k] = [Math.max(0, want[0] - more), t]; off.push('wants list'); }
+    if (off.length) toast(`Marked as owned, and taken off your ${off.join(' and ')}.`, () => { const u = now(); col.q[k + '\t' + v] = [n - more, u]; if (ord?.[0]) col.ord[k] = [ord[0], u, ord[2]]; if (want?.[0]) col.want[k] = [want[0], u]; changed(); repaint(k); });
   }
   changed();
 }
@@ -73,6 +98,7 @@ const photoUrls = {};
 function picFor(s, i) {
   const own = col.img[s.k[i]]?.[0];
   if (own) return 'photo:' + own;
+  if (is13(s.c[i])) return ['fr', 'en'].map(l => `https://assets.tcgdex.net/${l}/bw/${MCD13[s.c[i][2] - 1][5]}`).join(' ');
   return ix ? Core.picture(ix, s.n, s.c[i], col.src[s.n]?.[0]) : '';
 }
 const imgTag = (p, big, alt) => !p ? '' : p.startsWith('photo:')
@@ -91,16 +117,23 @@ async function fillPhotos(root) {
     } catch { im.classList.add('bad'); }
   }
 }
-document.addEventListener('load', e => { if (e.target.tagName === 'IMG') e.target.closest('.pic')?.classList.add('ok'); }, true);
-document.addEventListener('error', e => { const im = e.target; if (im.tagName !== 'IMG') return;
+function nextPic(im) {   // try the next source, or give up and show the name
   const [next, ...rest] = (im.dataset.more || '').split(' ').filter(Boolean);
   if (next) { im.dataset.more = rest.join(' '); im.src = next; } else im.classList.add('bad');
+}
+document.addEventListener('load', e => {
+  const im = e.target; if (im.tagName !== 'IMG') return;
+  // pokemontcg.io answers with a picture of a card back, always 640 by 892, when it doesn't have the card
+  if (im.naturalWidth === 640 && im.naturalHeight === 892 && im.src.includes('pokemontcg.io')) return nextPic(im);
+  im.closest('.pic')?.classList.add('ok');
 }, true);
+document.addEventListener('error', e => { if (e.target.tagName === 'IMG') nextPic(e.target); }, true);
 
 /* ================= prices (saved on this device, refreshed weekly) ================= */
 const Price = (() => {
   const WEEK = 7 * 864e5, o = { data: {}, fx: null, on: LS.get('prices', true), left: 0 }; let queue = [], active = 0, unsaved = 0, paintT, cache = new Map(), cacheIx = null, tries = {};
   o.match = (s, i) => {
+    if (is13(s.c[i])) { const c = s.c[i]; return [c[2], '', '', c[2], c[0], '2013bw-' + c[2]]; }
     if (!ix) return null; if (cacheIx !== ix) { cache = new Map(); cacheIx = ix; }
     const k = s.k[i]; if (k.startsWith('custom|')) return null;
     if (!cache.has(k)) cache.set(k, Core.match(ix, s.n, s.c[i], col.src[s.n]?.[0])); return cache.get(k);
@@ -120,16 +153,20 @@ const Price = (() => {
     const w = $('#worth'); if (w) w.innerHTML = o.line(w.dataset.set ? sheets.filter(s => s.n === w.dataset.set) : sheets);
     paintWants();
   }, 700); }
-  // Cardmarket finds a Pokémon by its name followed by its abilities and attacks, and other cards by name alone
-  const wantLine = j => { if (!j.name) return ''; const moves = [...(j.abilities || []), ...(j.attacks || [])].map(x => x.name).filter(Boolean); return j.category === 'Pokemon' ? (moves.length ? [j.name, ...moves].join(' ') : '') : j.name; };
-  o.names = ids => { const add = [...new Set(ids)].filter(id => o.data[id]?.[6] == null && (tries[id] || 0) < 3), f = new Set(add); if (!add.length) return 0; queue = [...add, ...queue.filter(x => !f.has(x))]; pump(); return add.length; };
+  // Cardmarket's own title for a card: "Alakazam [Damage Swap | Confuse Ray]" for a Pokémon, just the name for anything else
+  const title = j => {
+    if (!j.name) return '';
+    const name = j.name.replace(/\s*♂/g, ' [M]').replace(/\s*♀/g, ' [F]').replace(/’/g, "'").replace(/\s*★/g, ' Gold Star').replace(/\s*δ$/, ' δ Delta Species'), moves = [...(j.abilities || []), ...(j.attacks || [])].map(x => (x.name || '').replace(/[[\]]/g, '').trim()).filter(Boolean);
+    return j.category !== 'Pokemon' ? name : moves.length ? `${name} [${moves.join(' | ')}]` : '';
+  };
+  o.names = ids => { const add = [...new Set(ids)].filter(id => o.data[id]?.[7] == null && (tries[id] || 0) < 3), f = new Set(add); if (!add.length) return 0; queue = [...add, ...queue.filter(x => !f.has(x))]; pump(); return add.length; };
   async function one(id) {
     try {
-      const r = await fetch('https://api.tcgdex.net/v2/en/cards/' + encodeURIComponent(id));
+      const r = await fetch(`https://api.tcgdex.net/v2/${id.startsWith('2013bw-') ? 'fr' : 'en'}/cards/` + encodeURIComponent(id));
       if (!r.ok && r.status !== 404) throw 0;
       const j = r.ok ? await r.json() : {}, p = j.pricing || {}, m = p.cardmarket || {}, us = {};
       for (const [k, x] of Object.entries(p.tcgplayer || {})) if (x?.marketPrice) us[k] = x.marketPrice;
-      o.data[id] = [now(), m.avg30 || 0, m['avg30-holo'] || 0, m.trend || 0, m['trend-holo'] || 0, us, wantLine(j)];
+      o.data[id] = [now(), m.avg30 || 0, m['avg30-holo'] || 0, m.trend || 0, m['trend-holo'] || 0, us, '', id.startsWith('2013bw-') ? MCD13[id.slice(7) - 1][6] : title(j)];
     } catch { tries[id] = (tries[id] || 0) + 1; }
     if (++unsaved >= 60) persist();
   }
@@ -151,6 +188,7 @@ const Price = (() => {
   };
   // eBay UK, sold listings, newest first, leaving out graded cards and proxies
   o.ebay = (s, i, v) => {
+    if (is13(s.c[i])) { const m = MCD13[s.c[i][2] - 1]; return 'https://www.ebay.co.uk/sch/i.html?_nkw=' + encodeURIComponent(`pokemon ${m[0] === m[1] ? m[0] : `(${m[0]},${m[1]})`} ${s.c[i][2]}/12 mcdonalds 2013 -psa -cgc -bgs -graded -proxy`) + '&LH_Sold=1&LH_Complete=1&_sop=13'; }
     const c = s.c[i], m = o.match(s, i), id = m && m[5].slice(0, -(m[3].length + 1)), of = m && c[1] === s.n && /^\d+$/.test(m[3]) && !/promo/i.test(s.n) && !/^\d{4}/.test(id) && tcg.sets.find(x => x.id === id)?.of;
     const name = c[0].replace(/\(.*?\)/g, ' ').replace(/δ/g, 'delta'), num = of && +m[3] <= of * 2 ? m[3] + '/' + String(of).padStart(m[3].length > 2 ? 3 : 0, '0') : c[2];
     const extra = v === '1st Edition' ? '1st edition' : v === 'Rev Holo' ? 'reverse' : v === 'Shadowless' ? 'shadowless' : '';
@@ -204,16 +242,21 @@ function vHome() {
   const groups = [...new Set(show.map(x => x.s.g))];
   main.innerHTML = `<h1>${nf(cards)} cards in ${started.length} sets</h1><p class="dim">${pct(cards, of)}% of the ${nf(of)} cards in the sets you've started.</p><p id="worth">${Price.line(sheets)}</p>
   ${fresh.length ? `<div class="note"><p><b>New since your spreadsheet</b></p><div class="row">${fresh.map(f => `<button data-act="addset" data-v="${esc(f.id)}">Add ${esc(f.name)}</button>`).join('')}</div></div>` : ''}
+  ${(n => n ? `<p><button data-act="orders">${BOX}&nbsp; ${nf(n)} card${n > 1 ? 's' : ''} on the way</button></p>` : '')(orderList().length)}
   <div class="row">${seg('home', mode, [['started', 'My sets'], ['all', 'All sets']])}${eyeBtn()}</div>
   ${mode === 'started' ? groups.map(g => `<h2>${esc(g)}</h2><div class="sets">${show.filter(x => x.s.g === g).map(row).join('')}</div>`).join('')
       : groups.map(g => { const a = show.filter(x => x.s.g === g); return `<details data-g="${esc(g)}" ${LS.get('open', []).includes(g) ? 'open' : ''}><summary>${esc(g)} <span class="dim">${a.length} set${a.length > 1 ? 's' : ''}, ${nf(a.reduce((n, x) => n + x.h, 0))} owned</span></summary><div class="sets">${a.map(row).join('')}</div></details>`; }).join('')}`;
   main.querySelectorAll('details').forEach(d => d.addEventListener('toggle', () => { const o = new Set(LS.get('open', [])); d.open ? o.add(d.dataset.g) : o.delete(d.dataset.g); LS.set('open', [...o]); }));
 }
+const BOX = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 2.5 3.5 7v10l8.5 4.5 8.5-4.5V7zM3.5 7l8.5 4.5L20.5 7M12 11.5v10M7.7 4.8l8.6 4.5v4"/></svg>';
+const inFilter = (f, s, i, v) => f === 'all' || (f === 'ordered' ? ordQty(s.k[i]) > 0 && (!v || (col.ord[s.k[i]][2] || v) === v) : owns(s, i, v) === (f === 'have'));
+const FILTERS = [['all', 'All'], ['have', 'Have'], ['missing', 'Missing'], ['ordered', 'Ordered']];
 const tile = (si, i, v, showSet) => {
   const s = sheets[si], c = s.c[i], h = owns(s, i, v), n = v ? qty(s.k[i], v) : total(s, i);
-  return `<div class="tile${h ? ' have' : ''}" data-s="${si}" data-i="${i}"><button class="pic" data-act="open" aria-label="Details for ${esc(c[0])}"><span>${esc(c[0])}<small class="dim">${esc(c[2])}</small></span>${imgTag(picFor(s, i), false, '')}</button>
+  return `<div class="tile${h ? ' have' : ''}${ordQty(s.k[i]) ? ' ord' : ''}" data-s="${si}" data-i="${i}"><button class="pic" data-act="open" aria-label="Details for ${esc(c[0])}"><span>${esc(c[0])}<small class="dim">${esc(c[2])}</small></span>${imgTag(picFor(s, i), false, '')}</button>
   <button class="tick" data-act="tick" aria-pressed="${h}" aria-label="Have ${esc(c[0])} ${esc(c[2])}">${h ? (n > 1 ? n : '✓') : '+'}</button>
   <button class="heart" data-act="want" aria-pressed="${wantQty(s.k[i]) > 0}" aria-label="Want ${esc(c[0])} ${esc(c[2])}">${wantQty(s.k[i]) ? '♥\uFE0E' : '♡'}</button>
+  <div class="over"><button class="box" data-act="box" aria-pressed="${ordQty(s.k[i]) > 0}" aria-label="Ordered ${esc(c[0])} ${esc(c[2])}">${BOX}</button></div>
   <div class="cap"><b>${esc(c[0])}</b><span class="dim clip">${esc([c[2], showSet ? s.n : c[7] || (c[1] !== s.n ? c[1] : c[6])].filter(Boolean).join(' · '))}</span>${Price.on ? `<span class="price" data-pi="${si}~${i}~${esc(v || '')}">${Price.tag(Price.get(s, i, Price.shown(s, i, v)))}</span>` : ''}</div></div>`;
 };
 function vSet(name) {
@@ -224,10 +267,10 @@ function vSet(name) {
   const have = usable.filter(i => owns(s, i, v));
   const used = s.cols.filter((x, b) => s.c.some(c => c[8] >> b & 1));
   main.innerHTML = `${logoImg(s, 'logo')}<h1>${esc(s.n)}</h1>
-  <p><b id="n">${nf(have.length)}</b> of ${nf(usable.length)} ${v ? esc(v) + ' ' : ''}cards (<span id="p">${pct(have.length, usable.length)}</span>%)</p><div id="b" style="max-width:480px">${bar(have.length, usable.length)}</div><p id="worth" data-set="${esc(s.n)}">${Price.line([s])}</p>
+  <p><b id="n">${nf(have.length)}</b> of ${nf(usable.length)} ${v ? esc(vName(s, v)) + ' ' : ''}cards (<span id="p">${pct(have.length, usable.length)}</span>%)</p><div id="b" style="max-width:480px">${bar(have.length, usable.length)}</div><p id="worth" data-set="${esc(s.n)}">${Price.line([s])}</p>
   <div class="row"><select id="jump" class="grow" aria-label="Go to set" style="max-width:340px">${[...new Set(sheets.map(x => x.g))].map(g => `<optgroup label="${esc(g)}">${sheets.filter(x => x.g === g).map(x => `<option${x.n === s.n ? ' selected' : ''}>${esc(x.n)}</option>`).join('')}</optgroup>`).join('')}</select>
   ${si ? `<a class="btn" href="${url(sheets[si - 1].n)}" aria-label="Previous set">‹</a>` : ''}${si < sheets.length - 1 ? `<a class="btn" href="${url(sheets[si + 1].n)}" aria-label="Next set">›</a>` : ''}</div>
-  <div class="row">${seg('filter', view.filter, [['all', 'All'], ['have', 'Have'], ['missing', 'Missing']])}${used.length > 1 ? seg('variant', v, [['', 'Any version'], ...used.map(x => [x, x === 'Rev Holo' ? 'Reverse holo' : x])]) : ''}</div>
+  <div class="row">${seg('filter', view.filter, FILTERS)}${used.length > 1 ? seg('variant', v, [['', 'Any version'], ...used.map(x => [x, vName(s, x)])]) : ''}</div>
   <div class="row">${eyeBtn()}${have.length < usable.length ? '<button data-act="wantall">♡ Want all missing</button>' : ''}${bulbaLink(s, 'btn', 'Set history ↗')}</div>
   <div class="row"><input id="sq" class="grow" type="search" enterkeyhint="search" style="max-width:480px" placeholder="Search this set by name or number" aria-label="Search ${esc(s.n)} by name or number" value="${esc(view.sq)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
   <div id="sg"></div>
@@ -235,8 +278,9 @@ function vSet(name) {
   setGrid();
 }
 // Does a card match what was typed? Every word must match. A plain number means that exact card number.
+const nameOf = c => Core.plain(c[0]) + (is13(c) ? ' ' + Core.plain(MCD13[c[2] - 1][1]) : '');
 function matches(c, words) {
-  const name = Core.plain(c[0]), num = Core.numNorm(c[2]).toLowerCase(), digits = num.replace(/^[a-z]+/, '').replace(/^0+/, '');
+  const name = nameOf(c), num = Core.numNorm(c[2]).toLowerCase(), digits = num.replace(/^[a-z]+/, '').replace(/^0+/, '');
   return words.every(w => {
     if (name.includes(w)) return true;
     const n = Core.numNorm(w).toLowerCase(); if (!n) return false;
@@ -246,11 +290,11 @@ function matches(c, words) {
 function setGrid() {   // the cards on a set page; redrawn on its own while you type
   const si = sheets.findIndex(s => s.n === view.set), s = sheets[si], v = view.variant, words = Core.plain(view.sq).replace(/#/g, ' ').split(/\s+/).filter(Boolean);
   const found = s.c.map((c, i) => i).filter(i => (!v || variants(s, s.c[i]).includes(v) || qty(s.k[i], v)) && (!words.length || matches(s.c[i], words)));
-  const list = found.filter(i => view.filter === 'all' || owns(s, i, v) === (view.filter === 'have'));
+  const list = found.filter(i => inFilter(view.filter, s, i, v));
   const names = s.c.map(c => c[1]), runs = names.filter((n, i) => n !== names[i - 1]).length, heads = runs > 1 && runs === new Set(names).size && runs < 25;
   let prev = null, none = '';
-  if (!list.length) none = words.length ? (found.length ? `<p class="pad">No match among the cards you ${view.filter === 'have' ? 'have' : "'re missing"}, but ${nf(found.length)} in the whole set. <button data-act="filter" data-v="all">Show ${found.length > 1 ? 'them' : 'it'}</button></p>` : `<p class="pad">No cards in ${esc(s.n)} match that. Try part of a name, or just the number.</p>`)
-    : `<p class="pad">${view.filter === 'missing' ? 'Nothing missing here. Set complete!' : 'No cards marked here yet. Switch to All and tap + on the ones you have.'}</p>`;
+  if (!list.length) none = words.length ? (found.length ? `<p class="pad">No match among the cards you ${{ have: 'have', missing: "'re missing", ordered: "'ve ordered" }[view.filter]}, but ${nf(found.length)} in the whole set. <button data-act="filter" data-v="all">Show ${found.length > 1 ? 'them' : 'it'}</button></p>` : `<p class="pad">No cards in ${esc(s.n)} match that. Try part of a name, or just the number.</p>`)
+    : `<p class="pad">${view.filter === 'ordered' ? 'Nothing on order in this set. Tap the box on a missing card once you\'ve ordered it.' : view.filter === 'missing' ? 'Nothing missing here. Set complete!' : 'No cards marked here yet. Switch to All and tap + on the ones you have.'}</p>`;
   $('#sg').innerHTML = `${words.length && list.length ? `<p class="small dim" role="status">${nf(list.length)} match${list.length > 1 ? 'es' : ''}</p>` : ''}<div class="grid">${list.map(i => { const h = heads && names[i] !== prev ? `<div class="sub">${esc(prev = names[i])}</div>` : ''; return h + tile(si, i, v); }).join('')}</div>${none}`;
   fillPhotos($('#sg')); Price.watch($('#sg'));
 }
@@ -258,7 +302,7 @@ function vSearch() {
   if (!cat) return welcome();
   const kinds = ['Trainer', 'Energy', 'Grass', 'Fire', 'Water', 'Lightning', 'Psychic', 'Fighting', 'Darkness', 'Metal', 'Fairy', 'Dragon', 'Colorless'];
   main.innerHTML = `<h1>Find a card</h1><div class="row"><input id="q" class="grow" type="search" placeholder="Name, number or set, such as charizard base" aria-label="Search cards" value="${esc(view.q)}" autocomplete="off">
-  <select id="qt" aria-label="Type"><option value="">Any type</option><option value="pk"${view.qt === 'pk' ? ' selected' : ''}>All Pokémon</option>${kinds.map(k => `<option${k === view.qt ? ' selected' : ''}>${k}</option>`).join('')}</select>${seg('qs', view.qs, [['all', 'All'], ['have', 'Have'], ['missing', 'Missing']])}${eyeBtn()}</div><div id="res"></div>`;
+  <select id="qt" aria-label="Type"><option value="">Any type</option><option value="pk"${view.qt === 'pk' ? ' selected' : ''}>All Pokémon</option>${kinds.map(k => `<option${k === view.qt ? ' selected' : ''}>${k}</option>`).join('')}</select>${seg('qs', view.qs, FILTERS)}${eyeBtn()}</div><div id="res"></div>`;
   results(); if (matchMedia('(min-width:700px)').matches) $('#q').focus();
 }
 function results() {
@@ -266,8 +310,8 @@ function results() {
   if (!words.length && !view.qt) { $('#res').innerHTML = '<p class="dim">Type at least part of a name. Add a set name or number to narrow it down.</p>'; return; }
   sheets.forEach((s, si) => { const sn = Core.plain(s.n); s.c.forEach((c, i) => {
     if (view.qt === 'pk' ? /Trainer|Energy/.test(c[3]) : view.qt && !c[3].includes(view.qt)) return;
-    if (words.length) { const h = Core.plain(c[0]), rest = sn + ' ' + Core.plain(c[1]) + ' ' + c[2].toLowerCase(); if (!words.every(w => h.includes(w) || rest.includes(w))) return; }
-    const o = owns(s, i); if (view.qs !== 'all' && o !== (view.qs === 'have')) return;
+    if (words.length) { const h = nameOf(c), rest = sn + ' ' + Core.plain(c[1]) + ' ' + c[2].toLowerCase(); if (!words.every(w => h.includes(w) || rest.includes(w))) return; }
+    const o = owns(s, i); if (!inFilter(view.qs, s, i, '')) return;
     n++; const first = words.length && Core.plain(c[0]).startsWith(words[0]) ? 0 : 1; if (out.length < 4000) out.push([o ? 0 : 1, first, out.length, si, i]);
   }); });
   out.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
@@ -278,36 +322,74 @@ const eyeBtn = () => `<button data-act="eye" aria-pressed="${Price.on}">${Price.
 
 /* ---------- wants list and Cardmarket ---------- */
 const wantList = only => { const L = []; sheets.forEach((s, si) => { if (!only || s.n === only) s.k.forEach((k, i) => { const n = wantQty(k); if (n) L.push([si, i, n]); }); }); return L; };
+// What Cardmarket calls each set, where that differs. '' = not known, so the line goes out without a set.
+const CM_SET = { Expedition: 'Expedition Base Set', 'SVP Black Star Promos': 'SV Black Star Promos', 'W Promotional cards': '"W" Promos', 'Best of Game': 'Best of Game Cards Promos', Rumble: '', 'Kalos Starter Set': '', 'Futsal Collection': '', "McDonald's Collection 2021": "McDonald's Collection 25th Anniversary", "McDonald's Collection 2022": '', "McDonald's Collection 2023": '', "McDonald's Collection 2024": 'McDonald\'s Dragon Discovery' };
+const cmSet = (s, c) => { const n = s.n === "McDonald's Collection" ? c[1] : s.n; return n in CM_SET ? CM_SET[n] : n.startsWith("McDonald's Collection 20") ? n : !(n in RELEASED) ? '' : s.g === 'EX series' ? 'EX ' + n : n; };
+// 30th Celebration cards whose title has something extra on Cardmarket
+const CM_30 = { 10: 'Flame Tail | 30', 20: 'Wormhole | 30', 23: 'Thunder Shock | 30', 24: 'Volt Tackle | 30', 25: 'Spark | 30', 39: 'Iron Tail | 30', 62: 'Mach Bolt | Mach Bolt', 65: 'Psychic | 30C', 78: 'Splash | 30', 79: 'Stiffen | 30', 113: 'Pay Day | 30', 121: 'Elemental Blast | 30' };
+const cmMode = () => LS.get('cmode', 'set');
+// Cards of the same name in the same set, as Cardmarket numbers the ones with the same title V.1, V.2…
+const namesakes = (s, i) => { const c = s.c[i], ids = new Map(); s.c.forEach((d, j) => { if (d[0] === c[0] && d[1] === c[1]) { const m = Price.match(s, j); if (m && !ids.has(m[5])) ids.set(m[5], d[2]); } }); return ids; };
+const cmTitle = id => { const t = Price.data[id]?.[7], m = /^30th-0*(\d+)$/.exec(id); return t && m && CM_30[m[1]] ? t.replace(/ \[[^\]]*\]$/, ` [${CM_30[m[1]]}]`) : t; };
+// null = still looking it up, '' = can't be listed
+function cmLine(s, i) {
+  const m = Price.match(s, i); if (!m) return { text: '' };
+  const t = cmTitle(m[5]); if (t == null) return null; if (!t) return { text: '' };
+  const any = { text: t.replace(/ \[([^\]]*)\]$/, (_, x) => ' ' + x.replace(/ \| /g, ' ')) }; if (cmMode() !== 'set') return any;
+  const c = s.c[i], set = cmSet(s, c); if (!set || /\(/.test(t) || (/^(Diamond|Platinum)/.test(s.g) && t.endsWith(']'))) return { ...any, loose: true };
+  const ids = namesakes(s, i); for (const id of ids.keys()) if (cmTitle(id) == null) return null;
+  const same = [...ids].filter(([id]) => cmTitle(id) === t), split = n => /^(\D*)(\d+)$/.exec(String(n).split('/')[0].trim());
+  let v = s.n === 'Base Set' ? 1 : 0;   // V.2 is the Shadowless printing there
+  if (same.length > 1) {
+    const p = same.map(([id, n]) => [id, split(n)]); if (p.some(x => !x[1] || x[1][1] !== p[0][1]?.[1])) return { ...any, loose: true };
+    v = p.sort((a, b) => a[1][2] - b[1][2]).findIndex(x => x[0] === m[5]) + 1;
+  }
+  return { text: `${t}${v ? ` (V.${v})` : ''} (${set})` };
+}
 function wantLines(L) {
-  const sum = new Map(), skipped = []; let waiting = 0;
+  const sum = new Map(), skipped = [], loose = []; let waiting = 0;
   for (const [si, i, n] of L) {
-    const s = sheets[si], m = Price.match(s, i), line = m ? Price.data[m[5]]?.[6] : '';
-    if (line == null) waiting++; else if (!line) skipped.push([si, i]); else sum.set(line, (sum.get(line) || 0) + n);
+    const x = cmLine(sheets[si], i);
+    if (!x) waiting++; else if (!x.text) skipped.push([si, i]); else { sum.set(x.text, (sum.get(x.text) || 0) + n); if (x.loose) loose.push([si, i]); }
   }
   const all = [...sum].map(([t, n]) => `${n}x ${t}`), lists = []; for (let i = 0; i < all.length; i += 150) lists.push(all.slice(i, i + 150));   // Cardmarket allows 150 different cards per list
-  return { lists, skipped, waiting, merged: L.length - skipped.length - waiting - all.length };
+  return { lists, skipped, loose, waiting, merged: L.length - skipped.length - waiting - all.length };
 }
+const cmNote = (L, text) => L.length ? `<p class="small">${text}</p><ul class="small">${L.map(([si, i]) => `<li>${esc(sheets[si].c[i][0])} (${esc(sheets[si].n)} ${esc(sheets[si].c[i][2])})</li>`).join('')}</ul>` : '';
 function paintWants() {
   const box = $('#cm'); if (!box) return;
   const L = wantList(view.ws), x = wantLines(L);
   const sum = L.reduce((a, [si, i, n]) => a + (Price.get(sheets[si], i, primary(sheets[si], sheets[si].c[i]))?.gbp || 0) * n, 0);
   $('#wsum').innerHTML = `${nf(L.reduce((a, x) => a + x[2], 0))} card${L.length === 1 ? '' : 's'}${view.ws ? ` from ${esc(view.ws)}` : ''}${Price.on && sum ? `, roughly <b class="price">£${nf(Math.round(sum))}</b> at average prices` : ''}.`;
-  const key = JSON.stringify([x.lists, x.skipped, x.waiting > 0]); if (box.dataset.key === key) return; box.dataset.key = key;
+  const key = JSON.stringify([x.lists, x.skipped, x.loose, x.waiting > 0]); if (box.dataset.key === key) return; box.dataset.key = key;
   box.innerHTML = (x.waiting ? `<p>Looking up attack names for ${nf(x.waiting)} card${x.waiting > 1 ? 's' : ''}…</p>` : '') + x.lists.map((l, i) => `<label class="f">${x.lists.length > 1 ? `List ${i + 1} of ${x.lists.length} (${l.length} cards)` : 'List to paste'}<textarea id="cm${i}" readonly rows="${Math.min(8, l.length + 1)}">${esc(l.join('\n'))}</textarea></label><button class="go" data-act="copywants" data-v="${i}">Copy${x.lists.length > 1 ? ` list ${i + 1}` : ' for Cardmarket'}</button>`).join('')
-    + (x.skipped.length ? `<p class="small">Not in the list above, as the card database has no exact match or attacks for them. Add these on Cardmarket by hand:</p><ul class="small">${x.skipped.map(([si, i]) => `<li>${esc(sheets[si].c[i][0])} (${esc(sheets[si].n)} ${esc(sheets[si].c[i][2])})</li>`).join('')}</ul>` : '');
+    + cmNote(x.loose, "In the list without a set, as I don't know Cardmarket's exact label for these. Check the version and expansion after adding:") + cmNote(x.skipped, 'Not in the list above, as the card database has no exact match or attacks for them. Add these on Cardmarket by hand:');
+}
+const orderList = only => { const L = []; sheets.forEach((s, si) => { if (!only || s.n === only) s.k.forEach((k, i) => { const n = ordQty(k); if (n) L.push([si, i, n]); }); }); return L; };
+const wantsTabs = () => `<div class="row">${seg('wm', view.wm || 'want', [['want', `Wanted (${nf(wantList().length)})`], ['order', `On the way (${nf(orderList().length)})`]])}</div>`;
+function vOrders() {
+  const all = orderList(), names = [...new Set(all.map(x => sheets[x[0]].n))]; if (view.ws && !names.includes(view.ws)) view.ws = '';
+  const L = orderList(view.ws);
+  if (!all.length) { main.innerHTML = `<h1>On the way</h1>${wantsTabs()}<p>Nothing on order. Tap the box on a card you're missing once you've ordered it.</p>`; return; }
+  main.innerHTML = `<h1>On the way</h1>${wantsTabs()}<p>Tap <b>+</b> on a card when it arrives. It will be marked as owned and leave this list.</p>
+  <div class="row"><select id="ws" aria-label="Show orders from"><option value="">All sets</option>${names.map(n => `<option${n === view.ws ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>${eyeBtn()}<button data-act="arrived">${view.ws ? 'This set has' : 'Everything has'} arrived</button></div>
+  ${names.filter(n => !view.ws || n === view.ws).map(n => `<h2>${esc(n)}</h2><div class="grid">${L.filter(x => sheets[x[0]].n === n).map(x => tile(x[0], x[1], col.ord[sheets[x[0]].k[x[1]]][2] || '')).join('')}</div>`).join('')}`;
+  fillPhotos(main); Price.watch(main);
 }
 function vWants() {
   if (!cat) return welcome();
+  if (view.wm === 'order') return vOrders();
   const all = wantList(), names = [...new Set(all.map(x => sheets[x[0]].n))]; if (view.ws && !names.includes(view.ws)) view.ws = '';
   const L = wantList(view.ws);
-  if (!all.length) { main.innerHTML = '<h1>Wants list</h1><p>Nothing here yet. Tap the heart on a card you\'re missing, or open a set and choose <b>Want all missing</b>.</p><p><a class="btn go" href="#/">Go to your sets</a></p>'; return; }
-  main.innerHTML = `<h1>Wants list</h1><p id="wsum"></p>
+  if (!all.length) { main.innerHTML = '<h1>Wants list</h1>' + wantsTabs() + '<p>Nothing here yet. Tap the heart on a card you\'re missing, or open a set and choose <b>Want all missing</b>.</p><p><a class="btn go" href="#/">Go to your sets</a></p>'; return; }
+  main.innerHTML = `<h1>Wants list</h1>${wantsTabs()}<p id="wsum"></p>
   <div class="row"><select id="ws" aria-label="Show wants from"><option value="">All sets</option>${names.map(n => `<option${n === view.ws ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>${eyeBtn()}<button data-act="wantcsv">Download CSV</button><button data-act="clearwants">Clear ${view.ws ? 'this set' : 'list'}</button></div>
   <details class="cmbox" ${view.cm ? 'open' : ''}><summary>Send to Cardmarket</summary><ol><li>Copy the list below.</li><li>On Cardmarket, go to <b>Buying &gt; My Wants</b>, create a list and open it.</li><li>Choose <b>Add Deck List</b>, paste, and press the green <b>Add</b> button.</li><li>Run the <b>Shopping Wizard</b> from that list.</li></ol>
-  <p class="small"><b>Before you buy:</b> this list can't say which set you want, so Cardmarket adds each card as any version and expansion. To get the right printing, pick one set at a time above, then edit the expansion on Cardmarket.</p><div id="cm"></div></details>
+  ${seg('cmode', cmMode(), [['set', 'Exact set'], ['any', 'Any printing']])}
+  <p class="small">${cmMode() === 'set' ? 'Asks for the set and version on your list. If Cardmarket marks a line with a red cross, copy that card from <b>Any printing</b> instead.' : '<b>Before you buy:</b> Cardmarket adds each card as any version and expansion, so the Shopping Wizard may pick a different printing. Edit the expansion there if that matters.'}</p><div id="cm"></div></details>
   ${names.filter(n => !view.ws || n === view.ws).map(n => `<h2>${esc(n)}</h2><div class="grid">${L.filter(x => sheets[x[0]].n === n).map(x => tile(x[0], x[1], '')).join('')}</div>`).join('')}`;
   $('.cmbox').addEventListener('toggle', e => { view.cm = e.target.open; });
-  Price.names(L.map(([si, i]) => Price.match(sheets[si], i)?.[5]).filter(Boolean)); paintWants(); fillPhotos(main); Price.watch(main);
+  Price.names(L.flatMap(([si, i]) => [Price.match(sheets[si], i)?.[5], ...(cmMode() === 'set' ? namesakes(sheets[si], i).keys() : [])]).filter(Boolean)); paintWants(); fillPhotos(main); Price.watch(main);
 }
 
 /* ---------- set history ---------- */
@@ -421,9 +503,9 @@ function detail(si, i) {
   const n = flickAt(), m = Price.match(s, i); if (m) Price.want([m[5]], true);
   const vs = [...new Set([...variants(s, c), ...s.cols.filter(v => qty(k, v))])];
   d.innerHTML = `<div class="flick">${flick.list.length > 1 && n >= 0 ? `<button data-act="prev" aria-label="Previous card"${n ? '' : ' disabled'}>‹</button><span aria-live="polite">${nf(n + 1)} of ${nf(flick.list.length)}</span><button data-act="next" aria-label="Next card"${n < flick.list.length - 1 ? '' : ' disabled'}>›</button>` : ''}<button class="x" data-act="close" aria-label="Close">×</button></div><div class="det tile have" style="content-visibility:visible"><div class="pic"><span>${esc(c[0])}<small class="dim">No picture available</small></span>${imgTag(picFor(s, i), true, c[0])}</div>
-  <div><h2>${esc(c[0])}</h2><p class="dim">${esc(s.n)}${c[2] ? ' · ' + esc(c[2]) : ''}</p>${vs.map(v => `<div class="step"><span>${esc({ Have: 'Copies', 'Rev Holo': 'Reverse holo' }[v] || v)}</span><button data-act="q" data-v="${esc(v)}" data-d="-1" aria-label="One fewer">−</button><output>${qty(k, v)}</output><button data-act="q" data-v="${esc(v)}" data-d="1" aria-label="One more">+</button><div class="worth">${Price.on ? `<span data-dp="${esc(v)}">${priceHtml(s, i, v)}</span>` : ''}<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(Price.ebay(s, i, v))}">eBay sold</a></div></div>`).join('')}
-  <dl>${[['Original set', c[1] !== s.n && c[1]], ['Type', c[3]], ['HP', c[4]], ['Stage', c[5]], ['Rarity', c[6]], ['Details', c[7]]].filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join('')}</dl>
-  <div class="row"><button data-act="want" aria-pressed="${wantQty(k) > 0}">${wantQty(k) ? '♥\uFE0E On your wants list' : '♡ Add to wants list'}</button><label class="btn">${mine ? 'Replace my photo' : 'Use my own photo'}<input type="file" accept="image/*" data-file="photo" hidden></label>${mine ? '<button data-act="unphoto">Remove photo</button>' : ''}${k.startsWith('custom|') ? '<button data-act="delcard">Delete this card</button>' : ''}</div></div></div>`;
+  <div><h2>${esc(c[0])}</h2><p class="dim">${esc(s.n)}${c[2] ? ' · ' + esc(c[2]) : ''}</p>${vs.map(v => `<div class="step"><span>${esc(vName(s, v))}</span><button data-act="q" data-v="${esc(v)}" data-d="-1" aria-label="One fewer">−</button><output>${qty(k, v)}</output><button data-act="q" data-v="${esc(v)}" data-d="1" aria-label="One more">+</button><div class="worth">${Price.on ? `<span data-dp="${esc(v)}">${priceHtml(s, i, v)}</span>` : ''}<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(Price.ebay(s, i, v))}">eBay sold</a></div></div>`).join('')}
+  <dl>${[['Original set', c[1] !== s.n && c[1]], ['Type', c[3]], ['HP', c[4]], ['Stage', c[5]], ['Rarity', c[6]], ['Details', c[7]], ['Picture', is13(c) && !mine && 'Shows the original printing, without the McDonald\'s logo']].filter(x => x[1]).map(x => `<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join('')}</dl>
+  <div class="row">${ordQty(k) ? `<button class="go" data-act="got">It's arrived</button>` : ''}<button data-act="box" aria-pressed="${ordQty(k) > 0}">${BOX}&nbsp; ${ordQty(k) ? `On the way${s.cols.length > 1 && col.ord[k][2] ? ` (${esc(vName(s, col.ord[k][2]))})` : ''}` : 'Mark as ordered'}</button><button data-act="want" aria-pressed="${wantQty(k) > 0}">${wantQty(k) ? '♥\uFE0E On your wants list' : '♡ Add to wants list'}</button><label class="btn">${mine ? 'Replace my photo' : 'Use my own photo'}<input type="file" accept="image/*" data-file="photo" hidden></label>${mine ? '<button data-act="unphoto">Remove photo</button>' : ''}${k.startsWith('custom|') ? '<button data-act="delcard">Delete this card</button>' : ''}</div></div></div>`;
   fillPhotos(d); if (!d.open) d.showModal();
   for (const x of [flick.list[n + 1], flick.list[n - 1]]) if (n >= 0 && x) { const p = picFor(sheets[x[0]], x[1]); if (p && !p.startsWith('photo:')) new Image().src = Core.urlsFor(p, true)[0]; }   // get the neighbours ready
 }
@@ -438,7 +520,7 @@ let toastT;
 function toast(msg, undo) { const t = $('#toast'); t.textContent = msg; t._u = undo; if (undo) { const b = document.createElement('button'); b.textContent = 'Undo'; b.dataset.act = 'undo'; t.append(b); } t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), undo ? 6000 : 4500); }
 function paint(si, i) {   // update one tile and the counters without redrawing the page
   const v = location.hash.startsWith('#/set/') ? view.variant : '', s = sheets[si];
-  document.querySelectorAll(`main .tile[data-s="${si}"][data-i="${i}"]`).forEach(t => { const h = owns(s, i, v), n = v ? qty(s.k[i], v) : total(s, i), b = t.querySelector('.tick'); t.classList.toggle('have', h); b.textContent = h ? (n > 1 ? n : '✓') : '+'; b.setAttribute('aria-pressed', h); const w = t.querySelector('.heart'), on = wantQty(s.k[i]) > 0; w.textContent = on ? '♥\uFE0E' : '♡'; w.setAttribute('aria-pressed', on); });
+  document.querySelectorAll(`main .tile[data-s="${si}"][data-i="${i}"]`).forEach(t => { const h = owns(s, i, v), n = v ? qty(s.k[i], v) : total(s, i), b = t.querySelector('.tick'); t.classList.toggle('have', h); b.textContent = h ? (n > 1 ? n : '✓') : '+'; b.setAttribute('aria-pressed', h); const w = t.querySelector('.heart'), on = wantQty(s.k[i]) > 0; w.textContent = on ? '♥\uFE0E' : '♡'; w.setAttribute('aria-pressed', on); const o = ordQty(s.k[i]) > 0; t.classList.toggle('ord', o); t.querySelector('.box').setAttribute('aria-pressed', o); });
   if ($('#n') && view.set === s.n) { let h = 0, t = 0; s.c.forEach((c, j) => { if (v && !variants(s, c).includes(v) && !qty(s.k[j], v)) return; t++; if (owns(s, j, v)) h++; }); $('#n').textContent = nf(h); $('#p').textContent = pct(h, t); $('#b').innerHTML = bar(h, t); }
   const w = $('#worth'); if (w) w.innerHTML = Price.line(w.dataset.set ? [s] : sheets);
   document.querySelectorAll(`main .price[data-pi^="${si}~${i}~"]`).forEach(e => e.textContent = Price.tag(Price.get(s, i, Price.shown(s, i, v))));
@@ -452,8 +534,8 @@ const repaint = k => { sheets.forEach((s, si) => { const i = s.k.indexOf(k); if 
 const Act = {
   open: b => detail(...at(b)), close: () => $('#card').close(), prev: () => step(-1), next: () => step(1),
   tick(b) {
-    const [si, i] = at(b), s = sheets[si], k = s.k[i], v = (location.hash.startsWith('#/set/') && view.variant) || primary(s, s.c[i]), was = qty(k, v);
-    if (!was && owns(s, i, location.hash.startsWith('#/set/') ? view.variant : '')) return detail(si, i);
+    const [si, i] = at(b), s = sheets[si], k = s.k[i], v = (location.hash.startsWith('#/set/') && view.variant) || (ordQty(k) && col.ord[k][2]) || primary(s, s.c[i]), was = qty(k, v);
+    if (!was && !(ordQty(k) && (col.ord[k][2] || v) === v) && owns(s, i, location.hash.startsWith('#/set/') ? view.variant : '')) return detail(si, i);
     if (was > 1) return detail(si, i);
     setQty(k, v, was ? 0 : 1); paint(si, i);
     if (was) toast(`Removed ${s.c[i][0]}`, () => { setQty(k, v, was); paint(si, i); });
@@ -465,10 +547,26 @@ const Act = {
   look(b) { LS.set('look', b.dataset.v); applyLook(); route(); },
   eye() { Price.on = !Price.on; LS.set('prices', Price.on); route(); if (Price.on) Price.start(); },
   want(b) { const [si, i] = at(b), k = sheets[si].k[i]; col.want[k] = [wantQty(k) ? 0 : 1, now()]; changed(); repaint(k); if (b.closest('dialog')) { b.textContent = wantQty(k) ? '♥\uFE0E On your wants list' : '♡ Add to wants list'; b.setAttribute('aria-pressed', wantQty(k) > 0); } },
-  wantall() { const s = sheets.find(x => x.n === view.set), v = view.variant, add = s.k.filter((k, i) => !wantQty(k) && !owns(s, i, v) && (!v || variants(s, s.c[i]).includes(v))), t = now(); for (const k of add) col.want[k] = [1, t]; changed(); route(); toast(add.length ? `Added ${nf(add.length)} cards to your wants list.` : 'Those are all on your wants list already.', add.length ? () => { const u = now(); for (const k of add) col.want[k] = [0, u]; changed(); route(); } : null); },
+  box(b) {   // ordered or not; ordering takes the card off the wants list
+    const [si, i] = at(b), s = sheets[si], k = s.k[i], t = now(), old = col.ord[k] || [0], want = wantQty(k), on = !old[0];
+    col.ord[k] = [on ? 1 : 0, t, on ? (location.hash.startsWith('#/set/') && view.variant) || primary(s, s.c[i]) : old[2]];
+    if (on && want) col.want[k] = [Math.max(0, want - 1), t];
+    changed(); repaint(k); if (b.closest('dialog')) detail(si, i);
+    toast(on ? `On the way: ${s.c[i][0]}${want ? '. Taken off your wants list' : ''}.` : `${s.c[i][0]} is no longer on order.`, () => { const u = now(); col.ord[k] = [old[0], u, old[2]]; if (on && want) col.want[k] = [want, u]; changed(); repaint(k); if ($('#card').open) detail(si, i); });
+  },
+  got(b) { const [si, i] = at(b), s = sheets[si], k = s.k[i], v = col.ord[k][2] || primary(s, s.c[i]); setQty(k, v, qty(k, v) + 1); repaint(k); detail(si, i); },
+  arrived() {
+    const L = orderList(view.ws).map(([si, i, n]) => { const s = sheets[si], k = s.k[i], v = col.ord[k][2] || primary(s, s.c[i]); return [k, v, n, qty(k, v)]; }), t = now();
+    for (const [k, v, n, had] of L) { col.q[k + '\t' + v] = [had + n, t]; col.ord[k] = [0, t, v]; }
+    changed(); route(); toast(`${nf(L.length)} card${L.length === 1 ? '' : 's'} marked as owned.`, () => { const u = now(); for (const [k, v, n, had] of L) { col.q[k + '\t' + v] = [had, u]; col.ord[k] = [n, u, v]; } changed(); route(); });
+  },
+  orders() { view.wm = 'order'; view.ws = ''; location.hash = '#/wants'; },
+  wm(b) { view.wm = b.dataset.v; view.ws = ''; route(); },
+  wantall() { const s = sheets.find(x => x.n === view.set), v = view.variant, add = s.k.filter((k, i) => !wantQty(k) && !ordQty(k) && !owns(s, i, v) && (!v || variants(s, s.c[i]).includes(v))), t = now(); for (const k of add) col.want[k] = [1, t]; changed(); route(); toast(add.length ? `Added ${nf(add.length)} cards to your wants list.` : 'Those are all on your wants list already.', add.length ? () => { const u = now(); for (const k of add) col.want[k] = [0, u]; changed(); route(); } : null); },
   clearwants() { const gone = wantList(view.ws).map(([si, i, n]) => [sheets[si].k[i], n]), t = now(); for (const [k] of gone) col.want[k] = [0, t]; changed(); route(); toast(`Cleared ${nf(gone.length)} cards.`, () => { const u = now(); for (const [k, n] of gone) col.want[k] = [n, u]; changed(); route(); }); },
   async copywants(b) { const t = $('#cm' + b.dataset.v); try { await navigator.clipboard.writeText(t.value); toast('Copied. Paste it into Add Deck List on Cardmarket.'); } catch { t.focus(); t.select(); toast('Select the text and copy it.'); } },
-  wantcsv() { const out = [['Quantity', 'Name', 'Set', 'Number', 'Original set', 'Rarity', 'Details', 'Estimated price each (GBP)', 'Cardmarket text']]; for (const [si, i, n] of wantList(view.ws)) { const s = sheets[si], c = s.c[i], m = Price.match(s, i); out.push([n, c[0], s.n, c[2], c[1], c[6], c[7], Price.get(s, i, primary(s, c))?.gbp.toFixed(2) ?? '', m && Price.data[m[5]]?.[6] || '']); } save('wants-list.csv', toCsv(out), 'text/csv'); },
+  cmode(b) { LS.set('cmode', b.dataset.v); view.cm = true; route(); },
+  wantcsv() { const out = [['Quantity', 'Name', 'Set', 'Number', 'Original set', 'Rarity', 'Details', 'Estimated price each (GBP)', 'Cardmarket text']]; for (const [si, i, n] of wantList(view.ws)) { const s = sheets[si], c = s.c[i]; out.push([n, c[0], s.n, c[2], c[1], c[6], c[7], Price.get(s, i, primary(s, c))?.gbp.toFixed(2) ?? '', cmLine(s, i)?.text || '']); } save('wants-list.csv', toCsv(out), 'text/csv'); },
   back() { history.back(); }, fwd() { history.forward(); },
   sync() { LS.get('gh', {}).token ? Sync.now(true) : location.hash = '#/settings'; },
   async connect(b) {
